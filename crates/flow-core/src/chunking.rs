@@ -135,7 +135,9 @@ pub fn transcribe_long(
 pub fn assemble(plans: &[ChunkPlan], transcripts: &[Transcript], sample_rate: u32) -> Transcript {
     let mut out_text = String::new();
     let mut out_segments: Vec<TranscriptSegment> = Vec::new();
+    let mut out_words: Vec<TranscriptSegment> = Vec::new();
     let mut any_segments = false;
+    let mut any_words = false;
     // Previous chunk's emitted (post-dedup) text, for seam de-duplication.
     let mut prev_text = String::new();
 
@@ -153,16 +155,15 @@ pub fn assemble(plans: &[ChunkPlan], transcripts: &[Transcript], sample_rate: u3
             out_text.push_str(&text);
         }
 
+        let offset = plan.start as f32 / sample_rate as f32;
+
         if let Some(segments) = &t.segments {
             any_segments = true;
-            let offset = plan.start as f32 / sample_rate as f32;
-            for s in segments {
-                out_segments.push(TranscriptSegment {
-                    start: s.start + offset,
-                    end: s.end + offset,
-                    text: s.text.clone(),
-                });
-            }
+            out_segments.extend(offset_spans(segments, offset, plan.needs_dedup));
+        }
+        if let Some(words) = &t.words {
+            any_words = true;
+            out_words.extend(offset_spans(words, offset, plan.needs_dedup));
         }
 
         prev_text = text;
@@ -171,7 +172,29 @@ pub fn assemble(plans: &[ChunkPlan], transcripts: &[Transcript], sample_rate: u3
     Transcript {
         text: out_text,
         segments: if any_segments { Some(out_segments) } else { None },
+        words: if any_words { Some(out_words) } else { None },
     }
+}
+
+/// Shifts a chunk's spans into absolute time, dropping the ones that fall in
+/// the re-fed overlap after a hard cut.
+///
+/// [`dedup_seam`] removes the repeated *words* from the text at such a seam,
+/// but timed spans were previously offset and kept wholesale — so anything
+/// spoken in the overlap appeared twice on the timeline. Invisible at segment
+/// granularity in normal use (hard cuts need 35s of unbroken speech) and
+/// immediately visible at word granularity, where a duplicated word breaks the
+/// monotonicity that caption and cut logic depend on.
+fn offset_spans(spans: &[TranscriptSegment], offset: f32, needs_dedup: bool) -> Vec<TranscriptSegment> {
+    spans
+        .iter()
+        .filter(|s| !needs_dedup || s.start >= OVERLAP_SECS)
+        .map(|s| TranscriptSegment {
+            start: s.start + offset,
+            end: s.end + offset,
+            text: s.text.clone(),
+        })
+        .collect()
 }
 
 /// Splits `samples` into chunk spans, choosing each boundary via
@@ -444,7 +467,7 @@ mod tests {
     // ---- assemble (shared by transcribe_long and the rolling path) ----
 
     fn t(text: &str) -> Transcript {
-        Transcript { text: text.to_string(), segments: None }
+        Transcript { text: text.to_string(), segments: None, words: None }
     }
 
     #[test]
@@ -478,8 +501,8 @@ mod tests {
             ChunkPlan { start: SAMPLE_RATE as usize, len: SAMPLE_RATE as usize, needs_dedup: false },
         ];
         let transcripts = vec![
-            Transcript { text: "one".into(), segments: Some(vec![TranscriptSegment { start: 0.0, end: 0.5, text: "one".into() }]) },
-            Transcript { text: "two".into(), segments: Some(vec![TranscriptSegment { start: 0.0, end: 0.5, text: "two".into() }]) },
+            Transcript { text: "one".into(), segments: Some(vec![TranscriptSegment { start: 0.0, end: 0.5, text: "one".into() }]), words: None },
+            Transcript { text: "two".into(), segments: Some(vec![TranscriptSegment { start: 0.0, end: 0.5, text: "two".into() }]), words: None },
         ];
         let out = assemble(&plans, &transcripts, SAMPLE_RATE);
         let segs = out.segments.expect("segments present");

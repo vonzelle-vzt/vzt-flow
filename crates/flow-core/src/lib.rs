@@ -21,5 +21,6 @@ pub mod snippets;
 pub use audio::{AudioCommand, AudioRecorder, AudioReply};
 pub use chunking::transcribe_long;
 pub use config::Config;
-pub use engine::{ParakeetTranscriber, Transcript, TranscriptSegment, Transcriber};
+pub use engine::{group_words, ParakeetTranscriber, Transcript, TranscriptSegment, Transcriber};
+pub use transcribe_rs::onnx::parakeet::TimestampGranularity;
 pub use models::{model_root_dir, parakeet_model_dir, ModelStatus};

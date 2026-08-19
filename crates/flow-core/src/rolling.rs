@@ -367,7 +367,7 @@ pub fn spawn_rolling_worker(
 
                     let transcripts: Vec<Transcript> = results
                         .into_iter()
-                        .map(|o| o.unwrap_or_else(|| Transcript { text: String::new(), segments: None }))
+                        .map(|o| o.unwrap_or_else(|| Transcript { text: String::new(), segments: None, words: None }))
                         .collect();
                     let assembled = chunking::assemble(&plans, &transcripts, SAMPLE_RATE);
                     let audio_duration =
@@ -398,7 +398,7 @@ fn store_result(
         Ok(t) => t,
         Err(e) => {
             eprintln!("[vzt-flow] rolling chunk {idx} failed: {e}");
-            Transcript { text: String::new(), segments: None }
+            Transcript { text: String::new(), segments: None, words: None }
         }
     };
     let non_empty = !t.text.trim().is_empty();
