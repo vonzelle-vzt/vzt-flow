@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, StreamConfig};
+use cpal::{ErrorKind, SampleFormat, StreamConfig, SupportedStreamConfig, SupportedStreamConfigRange};
 
 use crate::rolling::IncrementalResampler;
 
@@ -75,15 +75,85 @@ pub fn default_input_device_info() -> Result<InputDeviceInfo> {
     let device = host
         .default_input_device()
         .context("no default input (microphone) device found")?;
-    let name = device.name().unwrap_or_else(|_| "unknown".to_string());
-    let config = device
-        .default_input_config()
-        .context("failed to read default input config")?;
+    let name = device
+        .description()
+        .map(|d| d.name().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+    let config = capture_config(&device).context("failed to read default input config")?;
     Ok(InputDeviceInfo {
         name,
-        sample_rate: config.sample_rate().0,
+        sample_rate: config.sample_rate(),
         channels: config.channels(),
     })
+}
+
+/// Sample formats the capture paths convert to f32.
+fn is_convertible(format: SampleFormat) -> bool {
+    matches!(format, SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16)
+}
+
+/// The config to open the microphone with: cpal's default for the device,
+/// unless that is in a format we don't convert.
+///
+/// cpal 0.18 ranks I32/I24/F64 above I16, so an ALSA device without F32 that
+/// 0.15 opened as I16 now defaults to a format the capture paths reject. For
+/// those, fall back to the best convertible config with the same channel
+/// count. Never needed on macOS, where the default is only ever F32 or I16.
+fn capture_config(device: &cpal::Device) -> Result<SupportedStreamConfig, cpal::Error> {
+    let default = device.default_input_config()?;
+    if is_convertible(default.sample_format()) {
+        return Ok(default);
+    }
+    let fallback = device
+        .supported_input_configs()
+        .ok()
+        .and_then(|ranges| best_convertible_config(ranges, default.channels()));
+    Ok(fallback.unwrap_or(default))
+}
+
+fn best_convertible_config(
+    ranges: impl Iterator<Item = SupportedStreamConfigRange>,
+    channels: u16,
+) -> Option<SupportedStreamConfig> {
+    ranges
+        .filter(|r| r.channels() == channels && is_convertible(r.sample_format()))
+        .max_by(|a, b| a.cmp_default_heuristics(b))
+        .map(|r| r.try_with_standard_sample_rate().unwrap_or_else(|| r.with_max_sample_rate()))
+}
+
+/// Whether an error from cpal's stream error callback means the capture is over.
+///
+/// That callback used to carry only faults, so any call meant a lost device.
+/// Since 0.18 it also carries notices about a stream that keeps running (an
+/// ALSA overrun cpal has already recovered from, for one), and those must not
+/// cut a recording short.
+pub(crate) fn stream_error_ends_capture(err: &cpal::Error) -> bool {
+    error_kind_ends_capture(err.kind(), || {
+        cpal::default_host().default_input_device().is_some()
+    })
+}
+
+fn error_kind_ends_capture(kind: ErrorKind, input_remains: impl FnOnce() -> bool) -> bool {
+    match kind {
+        ErrorKind::Xrun | ErrorKind::RealtimeDenied => false,
+        // WASAPI: the default input changed and Windows moved the stream to
+        // the new one. Also sent when the microphone went away with nothing to
+        // move to, which is still a lost device.
+        ErrorKind::DeviceChanged => !input_remains(),
+        _ => true,
+    }
+}
+
+/// i16 capture samples as f32 in `[-1, 1]`.
+pub(crate) fn i16_to_f32(data: &[i16]) -> Vec<f32> {
+    data.iter().map(|&s| s as f32 / i16::MAX as f32).collect()
+}
+
+/// u16 capture samples (silence at mid-scale) as f32 in `[-1, 1]`.
+pub(crate) fn u16_to_f32(data: &[u16]) -> Vec<f32> {
+    data.iter()
+        .map(|&s| (s as f32 - u16::MAX as f32 / 2.0) / (u16::MAX as f32 / 2.0))
+        .collect()
 }
 
 pub struct AudioRecorder;
@@ -97,21 +167,19 @@ impl AudioRecorder {
         let device = host
             .default_input_device()
             .context("no default input (microphone) device found")?;
-        let config = device
-            .default_input_config()
-            .context("failed to read default input config")?;
+        let config = capture_config(&device).context("failed to read default input config")?;
 
         let sample_format = config.sample_format();
         let stream_config: StreamConfig = config.into();
-        let in_rate = stream_config.sample_rate.0;
+        let in_rate = stream_config.sample_rate;
         let in_channels = stream_config.channels as usize;
 
         let (tx, rx) = mpsc::channel::<Vec<f32>>();
-        let err_fn = |err| eprintln!("audio input stream error: {err}");
+        let err_fn = |err: cpal::Error| eprintln!("audio input stream error: {err}");
 
         let stream = match sample_format {
             SampleFormat::F32 => device.build_input_stream(
-                &stream_config,
+                stream_config,
                 move |data: &[f32], _| {
                     let _ = tx.send(data.to_vec());
                 },
@@ -119,22 +187,17 @@ impl AudioRecorder {
                 None,
             ),
             SampleFormat::I16 => device.build_input_stream(
-                &stream_config,
+                stream_config,
                 move |data: &[i16], _| {
-                    let converted: Vec<f32> = data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-                    let _ = tx.send(converted);
+                    let _ = tx.send(i16_to_f32(data));
                 },
                 err_fn,
                 None,
             ),
             SampleFormat::U16 => device.build_input_stream(
-                &stream_config,
+                stream_config,
                 move |data: &[u16], _| {
-                    let converted: Vec<f32> = data
-                        .iter()
-                        .map(|&s| (s as f32 - u16::MAX as f32 / 2.0) / (u16::MAX as f32 / 2.0))
-                        .collect();
-                    let _ = tx.send(converted);
+                    let _ = tx.send(u16_to_f32(data));
                 },
                 err_fn,
                 None,
@@ -202,9 +265,8 @@ impl AudioRecorder {
 
 /// Commands accepted by the audio worker thread spawned by
 /// [`spawn_audio_worker`]. The worker owns the cpal `Stream` for the
-/// lifetime of a recording (cpal streams are not `Send`, so they can never
-/// leave the thread that created them) and is driven entirely by this
-/// channel instead.
+/// lifetime of a recording (it never leaves the thread that created it) and
+/// is driven entirely by this channel instead.
 pub enum AudioCommand {
     /// Open the input stream and start accumulating samples. `max_secs` is a
     /// hard cap: once the recording reaches it the worker auto-stops and
@@ -343,8 +405,8 @@ pub fn spawn_audio_worker(
 
 /// Opens the input stream, accumulates samples until a `Stop`/`Cancel`
 /// command (or the sender disconnects), and replies accordingly. Lives
-/// entirely on the audio worker thread so the non-`Send` cpal `Stream`
-/// never has to cross a thread boundary.
+/// entirely on the audio worker thread so the cpal `Stream` never has to
+/// cross a thread boundary.
 fn run_one_recording(
     cmd_rx: &mpsc::Receiver<AudioCommand>,
     reply_tx: &mpsc::Sender<AudioReply>,
@@ -355,7 +417,7 @@ fn run_one_recording(
     let (data_tx, data_rx) = mpsc::channel::<Vec<f32>>();
 
     // Raised by cpal's error callback (runs on cpal's own thread) when the
-    // input device faults mid-stream — device unplugged, sample-format change,
+    // input device faults mid-stream — device unplugged, sample-rate change,
     // etc. The capture loop polls it and treats it as a clean fault stop.
     let device_lost = Arc::new(AtomicBool::new(false));
 
@@ -561,24 +623,24 @@ fn open_input_stream(
     let device = host
         .default_input_device()
         .context("no default input (microphone) device found")?;
-    let config = device
-        .default_input_config()
-        .context("failed to read default input config")?;
+    let config = capture_config(&device).context("failed to read default input config")?;
 
     let sample_format = config.sample_format();
     let stream_config: StreamConfig = config.into();
-    let in_rate = stream_config.sample_rate.0;
+    let in_rate = stream_config.sample_rate;
     let in_channels = stream_config.channels as usize;
 
     let err_flag = device_lost;
-    let err_fn = move |err| {
+    let err_fn = move |err: cpal::Error| {
         eprintln!("audio input stream error: {err}");
-        err_flag.store(true, Ordering::SeqCst);
+        if stream_error_ends_capture(&err) {
+            err_flag.store(true, Ordering::SeqCst);
+        }
     };
 
     let stream = match sample_format {
         SampleFormat::F32 => device.build_input_stream(
-            &stream_config,
+            stream_config,
             move |data: &[f32], _| {
                 let _ = data_tx.send(data.to_vec());
             },
@@ -586,22 +648,17 @@ fn open_input_stream(
             None,
         ),
         SampleFormat::I16 => device.build_input_stream(
-            &stream_config,
+            stream_config,
             move |data: &[i16], _| {
-                let converted: Vec<f32> = data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-                let _ = data_tx.send(converted);
+                let _ = data_tx.send(i16_to_f32(data));
             },
             err_fn,
             None,
         ),
         SampleFormat::U16 => device.build_input_stream(
-            &stream_config,
+            stream_config,
             move |data: &[u16], _| {
-                let converted: Vec<f32> = data
-                    .iter()
-                    .map(|&s| (s as f32 - u16::MAX as f32 / 2.0) / (u16::MAX as f32 / 2.0))
-                    .collect();
-                let _ = data_tx.send(converted);
+                let _ = data_tx.send(u16_to_f32(data));
             },
             err_fn,
             None,
@@ -902,6 +959,106 @@ mod tests {
         assert!(!d.push_frame(0.001));
         assert!(!d.push_frame(0.001));
         assert!(d.push_frame(0.001)); // now 3 quiet frames since the last loud one
+    }
+
+    // BEGIN capture-format pins
+    // Literal expected values, not a re-derivation: these are what cpal 0.15
+    // capture produced, and a silent change here garbles every dictation.
+    #[test]
+    fn i16_capture_scaling_is_pinned() {
+        assert_eq!(
+            i16_to_f32(&[0, 1, -1, 16_384, i16::MAX, -i16::MAX, i16::MIN]),
+            [0.0, 3.051_851e-5, -3.051_851e-5, 0.500_015_26, 1.0, -1.0, -1.000_030_5]
+        );
+    }
+
+    #[test]
+    fn u16_capture_scaling_is_pinned() {
+        assert_eq!(
+            u16_to_f32(&[0, 16_384, 32_767, 32_768, 49_152, u16::MAX]),
+            [-1.0, -0.499_992_37, -1.525_902_2e-5, 1.525_902_2e-5, 0.500_022_9, 1.0]
+        );
+    }
+
+    #[test]
+    fn downmix_averages_interleaved_frames() {
+        assert_eq!(downmix_to_mono(&[0.25, -0.5, 1.0], 1), [0.25, -0.5, 1.0]);
+        assert_eq!(downmix_to_mono(&[1.0, 0.0, -0.5, -0.25], 2), [0.5, -0.375]);
+        assert_eq!(downmix_to_mono(&[0.75, 0.0, 0.0, 0.0, 0.5, 1.0], 3), [0.25, 0.5]);
+    }
+
+    /// The same 440 Hz stereo tone delivered as f32, i16 and u16 must reach
+    /// the engine as the same 16 kHz mono audio.
+    #[test]
+    fn every_capture_format_yields_the_same_16k_mono() {
+        let tone: Vec<f32> = (0..4_800)
+            .flat_map(|i| {
+                let s = 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin();
+                [s, s * 0.5] // left louder than right, so a lost channel shows
+            })
+            .collect();
+        let as_i16: Vec<i16> = tone.iter().map(|s| (s * 32_767.0).round() as i16).collect();
+        let as_u16: Vec<u16> = tone.iter().map(|s| (s * 32_767.5 + 32_767.5).round() as u16).collect();
+        let to_engine = |raw: &[f32]| resample_linear(&downmix_to_mono(raw, 2), 48_000, TARGET_SAMPLE_RATE);
+
+        let want = to_engine(&tone);
+        assert_eq!(want.len(), 1_600); // 0.1s
+        let peak = want.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!((peak - 0.375).abs() < 1e-3, "mean of 0.5 and 0.25, got {peak}");
+        for got in [to_engine(&i16_to_f32(&as_i16)), to_engine(&u16_to_f32(&as_u16))] {
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() < 5e-5, "{g} vs {w}");
+            }
+        }
+    }
+    // END capture-format pins
+
+    #[test]
+    fn only_real_faults_end_a_capture() {
+        let ends = |kind, input_remains| error_kind_ends_capture(kind, || input_remains);
+        for kind in [
+            ErrorKind::DeviceNotAvailable,
+            ErrorKind::StreamInvalidated,
+            ErrorKind::PermissionDenied,
+            ErrorKind::BackendError,
+            ErrorKind::Other,
+        ] {
+            assert!(ends(kind, true), "{kind:?} must end the recording");
+        }
+        // The stream is still running after these.
+        assert!(!ends(ErrorKind::Xrun, true));
+        assert!(!ends(ErrorKind::RealtimeDenied, true));
+        // Rerouted to another microphone vs. the only microphone unplugged.
+        assert!(!ends(ErrorKind::DeviceChanged, true));
+        assert!(ends(ErrorKind::DeviceChanged, false));
+    }
+
+    #[test]
+    fn capture_falls_back_to_a_format_we_convert() {
+        let range = |channels, min, max, format| {
+            SupportedStreamConfigRange::new(channels, min, max, cpal::SupportedBufferSize::Unknown, format)
+        };
+        // A raw ALSA device with no F32: cpal 0.18 would default to I32.
+        let hw = [
+            range(2, 8_000, 192_000, SampleFormat::U16),
+            range(2, 8_000, 192_000, SampleFormat::I16),
+            range(2, 8_000, 192_000, SampleFormat::I32),
+            range(1, 8_000, 192_000, SampleFormat::F32),
+        ];
+        let got = best_convertible_config(hw.into_iter(), 2).expect("I16 is available");
+        assert_eq!(
+            (got.sample_format(), got.channels(), got.sample_rate()),
+            (SampleFormat::I16, 2, 48_000)
+        );
+
+        // No standard rate in range: the device's maximum, never a rate it lacks.
+        let slow = [range(1, 8_000, 16_000, SampleFormat::I16)];
+        let got = best_convertible_config(slow.into_iter(), 1).expect("I16 is available");
+        assert_eq!(got.sample_rate(), 16_000);
+
+        let i32_only = [range(2, 8_000, 192_000, SampleFormat::I32)];
+        assert!(best_convertible_config(i32_only.into_iter(), 2).is_none());
     }
 
     /// A cancel that arrives when the worker is not capturing must still be

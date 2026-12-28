@@ -1100,7 +1100,7 @@ mod session {
                 .context("failed to spawn transcription worker")?
         };
 
-        // Microphone source on its own thread (cpal streams are !Send).
+        // Microphone source on its own thread, which owns its cpal stream.
         let mic_flush = flush_tx.clone();
         let mic_stop = Arc::clone(&stop);
         let mic = std::thread::Builder::new()
@@ -1257,6 +1257,8 @@ mod session {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
         use cpal::{SampleFormat, StreamConfig};
 
+        use crate::audio::{i16_to_f32, stream_error_ends_capture, u16_to_f32};
+
         let host = cpal::default_host();
         let device = host
             .default_input_device()
@@ -1266,15 +1268,21 @@ mod session {
             .context("failed to read default input config")?;
         let sample_format = config.sample_format();
         let stream_config: StreamConfig = config.into();
-        let in_rate = stream_config.sample_rate.0;
+        let in_rate = stream_config.sample_rate;
         let in_channels = stream_config.channels as usize;
 
         let (data_tx, data_rx) = mpsc::channel::<Vec<f32>>();
         let (error_tx, error_rx) = mpsc::channel();
-        let err_fn = move |err: cpal::StreamError| { let _ = error_tx.send(err.to_string()); };
+        let err_fn = move |err: cpal::Error| {
+            if stream_error_ends_capture(&err) {
+                let _ = error_tx.send(err.to_string());
+            } else {
+                eprintln!("[vzt-flow] mic stream notice: {err}");
+            }
+        };
         let stream = match sample_format {
             SampleFormat::F32 => device.build_input_stream(
-                &stream_config,
+                stream_config,
                 move |data: &[f32], _| {
                     let _ = data_tx.send(data.to_vec());
                 },
@@ -1282,22 +1290,17 @@ mod session {
                 None,
             ),
             SampleFormat::I16 => device.build_input_stream(
-                &stream_config,
+                stream_config,
                 move |data: &[i16], _| {
-                    let _ =
-                        data_tx.send(data.iter().map(|&s| s as f32 / i16::MAX as f32).collect());
+                    let _ = data_tx.send(i16_to_f32(data));
                 },
                 err_fn,
                 None,
             ),
             SampleFormat::U16 => device.build_input_stream(
-                &stream_config,
+                stream_config,
                 move |data: &[u16], _| {
-                    let _ = data_tx.send(
-                        data.iter()
-                            .map(|&s| (s as f32 - u16::MAX as f32 / 2.0) / (u16::MAX as f32 / 2.0))
-                            .collect(),
-                    );
+                    let _ = data_tx.send(u16_to_f32(data));
                 },
                 err_fn,
                 None,
