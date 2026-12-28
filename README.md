@@ -506,6 +506,8 @@ and MCP server with `curl … | NO_APP=1 bash` as above.
 
 ### Build from source
 
+Needs Rust 1.97 or newer (`rustc --version`; `rustup update stable` if older).
+
 ```bash
 git clone https://github.com/vonzelle-vzt/vzt-flow.git
 cd vzt-flow

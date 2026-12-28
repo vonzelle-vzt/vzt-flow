@@ -3,6 +3,7 @@ name = "vzt-flow-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [lib]
 name = "vzt_flow_desktop_lib"
@@ -38,6 +39,9 @@ core-foundation = "0.10"
 # Windows hold-to-talk hotkey (see coordinator.rs's `spawn_hotkey_monitor`);
 # macOS uses flow-core's CGEventTap instead and never needs this plugin.
 tauri-plugin-global-shortcut = "2"
+# `ShowWindowAsync` for the overlay (see overlay.rs `set_overlay_visible`). Must
+# stay on the same `windows` version tauri uses: it is tauri's HWND type.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Linux (X11) hold-to-talk hotkey — same tauri-plugin-global-shortcut path as

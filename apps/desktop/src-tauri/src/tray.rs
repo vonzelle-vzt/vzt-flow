@@ -160,7 +160,7 @@ pub fn meeting_toggle_label(state: Option<&SessionState>) -> (&'static str, bool
 /// A monochrome (alpha-only) mic glyph on a transparent background — the
 /// shape template-mode tray icons need. The app's main `.icns`/`.ico` icon
 /// is a flat-colored square with no transparency, which under
-/// `icon_as_template` renders as one solid opaque block instead of a
+/// `icon_templated` renders as one solid opaque block instead of a
 /// glyph, so the tray uses this dedicated asset instead.
 const TRAY_ICON_BYTES: &[u8] = include_bytes!("../icons/tray-icon.png");
 
@@ -170,8 +170,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let icon = tauri::image::Image::from_bytes(TRAY_ICON_BYTES)?;
 
     TrayIconBuilder::with_id(TRAY_ID)
-        .icon(icon)
-        .icon_as_template(true)
+        .icon_templated(icon)
         .tooltip("VZT Flow")
         .menu(&menu)
         .show_menu_on_left_click(true)
