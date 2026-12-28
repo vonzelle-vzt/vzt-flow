@@ -41,6 +41,7 @@ export interface DaemonResponse {
     rtf: number;
     clean_text: string;
     mode: string;
+    latency_ms?: number;
   }>;
 }
 

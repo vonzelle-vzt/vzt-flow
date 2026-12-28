@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crate::audio::TARGET_SAMPLE_RATE;
 use crate::chunking::transcribe_long;
 use crate::engine::{ParakeetTranscriber, Transcriber, Transcript};
+use crate::history::asr_rtf;
 
 pub enum ModelCommand {
     /// Transcribe a complete recording. Long audio is chunked internally by
@@ -170,11 +171,7 @@ fn spawn_with(
                         let infer_time = started.elapsed();
                         match result {
                             Ok(transcript) => {
-                                let rtf = if audio_duration.as_secs_f64() > 0.0 {
-                                    infer_time.as_secs_f64() / audio_duration.as_secs_f64()
-                                } else {
-                                    0.0
-                                };
+                                let rtf = asr_rtf(infer_time, audio_duration.as_secs_f64());
                                 eprintln!(
                                     "[vzt-flow] transcribed {:.2}s {} in {:.2}s (RTF {:.3})",
                                     audio_duration.as_secs_f64(),
@@ -182,7 +179,11 @@ fn spawn_with(
                                     infer_time.as_secs_f64(),
                                     rtf
                                 );
-                                let _ = reply.send(transcript.map_err(|e| e.to_string()));
+                                let _ = reply.send(
+                                    transcript
+                                        .map(|t| Transcript { asr_time: infer_time, ..t })
+                                        .map_err(|e| e.to_string()),
+                                );
                             }
                             Err(_panic) => {
                                 eprintln!(
@@ -219,11 +220,13 @@ mod tests {
     struct Stub;
     impl Transcriber for Stub {
         fn transcribe(&mut self, _s: &[f32]) -> anyhow::Result<Transcript> {
-            Ok(Transcript { text: "ok".into(), segments: None })
+            Ok(Transcript { text: "ok".into(), segments: None, asr_time: Default::default() })
         }
     }
 
-    fn harness() -> (
+    fn harness(
+        idle_timeout: Duration,
+    ) -> (
         mpsc::Sender<ModelCommand>,
         mpsc::Receiver<ModelStatusEvent>,
         Arc<AtomicUsize>,
@@ -237,7 +240,7 @@ mod tests {
         });
         let (tx, rx) = mpsc::channel();
         let (stx, srx) = mpsc::channel();
-        let h = spawn_with(PathBuf::from("/nonexistent"), Duration::from_secs(60), rx, stx, loader);
+        let h = spawn_with(PathBuf::from("/nonexistent"), idle_timeout, rx, stx, loader);
         (tx, srx, loads, h)
     }
 
@@ -249,7 +252,7 @@ mod tests {
 
     #[test]
     fn warmup_loads_once_and_a_later_chunk_does_not_reload() {
-        let (tx, srx, loads, h) = harness();
+        let (tx, srx, loads, h) = harness(Duration::from_secs(60));
         tx.send(ModelCommand::Warmup).unwrap();
         assert!(matches!(srx.recv_timeout(Duration::from_secs(5)), Ok(ModelStatusEvent::Loading)));
         assert!(matches!(srx.recv_timeout(Duration::from_secs(5)), Ok(ModelStatusEvent::Loaded { .. })));
@@ -261,7 +264,7 @@ mod tests {
 
     #[test]
     fn warmup_on_a_loaded_model_does_not_reload() {
-        let (tx, _srx, loads, h) = harness();
+        let (tx, _srx, loads, h) = harness(Duration::from_secs(60));
         chunk(&tx); // lazy load
         tx.send(ModelCommand::Warmup).unwrap();
         tx.send(ModelCommand::Warmup).unwrap();
@@ -314,71 +317,43 @@ mod tests {
         }
     }
 
-    #[test]
-    fn warmup_is_not_answered_and_never_blocks_the_sender() {
-        let (cmd_tx, _status_rx) = failing_harness(Duration::from_secs(300));
-
-        // `Warmup` carries no reply channel, so there is nothing to wait on;
-        // the send itself must return immediately.
-        let result = cmd_tx.send(ModelCommand::Warmup);
-        assert!(result.is_ok(), "Warmup send should succeed without blocking on any reply");
+    /// Sends a `Warmup` and waits for the stub load to complete.
+    fn warm_up_and_wait(tx: &mpsc::Sender<ModelCommand>, srx: &mpsc::Receiver<ModelStatusEvent>) {
+        tx.send(ModelCommand::Warmup).unwrap();
+        assert!(matches!(srx.recv_timeout(Duration::from_secs(5)), Ok(ModelStatusEvent::Loading)));
+        assert!(matches!(srx.recv_timeout(Duration::from_secs(5)), Ok(ModelStatusEvent::Loaded { .. })));
     }
 
     #[test]
     fn warmup_resets_the_idle_timer() {
-        let idle_timeout = Duration::from_millis(300);
-        let (cmd_tx, status_rx) = failing_harness(idle_timeout);
+        let (tx, srx, _loads, h) = harness(Duration::from_millis(400));
+        warm_up_and_wait(&tx, &srx);
+        let loaded = Instant::now();
+        let left = |ms: u64| (loaded + Duration::from_millis(ms)).saturating_duration_since(Instant::now());
 
-        // Two Warmups 200ms apart against a missing model: each resets
-        // `last_used`, so the idle-unload branch should never fire before
-        // 400ms even though the timeout itself is only 300ms.
-        cmd_tx.send(ModelCommand::Warmup).unwrap();
-        std::thread::sleep(Duration::from_millis(200));
-        cmd_tx.send(ModelCommand::Warmup).unwrap();
+        std::thread::sleep(left(250));
+        tx.send(ModelCommand::Warmup).unwrap();
 
-        let deadline = Instant::now() + Duration::from_millis(400);
-        while Instant::now() < deadline {
-            if let Ok(ModelStatusEvent::Unloaded) = status_rx.try_recv() {
-                panic!("Unloaded fired before the idle timer should have elapsed");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-
-        // The thread must still be responsive: a further Warmup still
-        // produces a LoadFailed rather than silence from a wedged loop.
-        cmd_tx.send(ModelCommand::Warmup).unwrap();
-        match recv_past_loading(&status_rx) {
-            ModelStatusEvent::LoadFailed(_) => {}
-            other => panic!("expected LoadFailed, thread appears wedged: got {other:?}"),
-        }
+        // The original deadline (400ms) passes without an unload...
+        assert!(
+            matches!(srx.recv_timeout(left(500)), Err(mpsc::RecvTimeoutError::Timeout)),
+            "unloaded before the refreshed idle deadline"
+        );
+        // ...and the refreshed one (~650ms) does unload.
+        assert!(matches!(srx.recv_timeout(left(1500)), Ok(ModelStatusEvent::Unloaded)));
+        drop(tx);
+        h.join().unwrap();
     }
 
     #[test]
     fn a_never_used_preload_still_unloads() {
-        // Documents the intent: a Warmup that is never followed by a
-        // transcribe still counts as "used" for idle-unload purposes via
-        // `last_used = Instant::now()`, so the unload branch's existing
-        // guard (`model.is_some() && last_used.elapsed() >= idle_timeout`)
-        // is what eventually reclaims it — no separate "warmed but idle"
-        // path is needed. Exercised here against a failing load (so no real
-        // model is required): after a short idle_timeout with no further
-        // activity, the loop must still observe timeouts and stay alive
-        // rather than getting stuck waiting on `recv_timeout`.
-        let idle_timeout = Duration::from_millis(100);
-        let (cmd_tx, status_rx) = failing_harness(idle_timeout);
-
-        cmd_tx.send(ModelCommand::Warmup).unwrap();
-        // Drain the Loading + LoadFailed from the Warmup itself.
-        let _ = recv_past_loading(&status_rx);
-
-        // No model ever loaded (load failed), so there is nothing to
-        // unload — but the loop must still be alive and responsive after
-        // several idle_timeout windows have elapsed with no activity.
-        std::thread::sleep(idle_timeout * 4);
-        cmd_tx.send(ModelCommand::Warmup).unwrap();
-        match recv_past_loading(&status_rx) {
-            ModelStatusEvent::LoadFailed(_) => {}
-            other => panic!("expected LoadFailed, thread appears wedged: got {other:?}"),
-        }
+        // A Warmup never followed by a transcription must not pin the model
+        // in memory forever.
+        let (tx, srx, loads, h) = harness(Duration::from_millis(150));
+        warm_up_and_wait(&tx, &srx);
+        assert!(matches!(srx.recv_timeout(Duration::from_secs(5)), Ok(ModelStatusEvent::Unloaded)));
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        drop(tx);
+        h.join().unwrap();
     }
 }

@@ -2,7 +2,7 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -20,8 +20,9 @@ pub struct HistoryEntry {
     pub app: Option<String>,
     pub raw_text: String,
     pub duration_s: f64,
-    /// Real-time factor: transcription wall time / audio duration. Lower is
-    /// faster than real time.
+    /// Real-time factor: speech-model wall time (all chunks plus the tail,
+    /// excluding model load) / audio duration. Lower is faster than real time.
+    /// See [`asr_rtf`]. Lines written before this was measured hold 0.0.
     pub rtf: f64,
     /// The text that was actually pasted, after dictionary correction plus
     /// code-mode/cleanup. Equal to `raw_text` in `raw` mode. `#[serde(default)]`
@@ -30,6 +31,21 @@ pub struct HistoryEntry {
     /// The pipeline mode that produced `clean_text`: "raw", "clean",
     /// "polish", or "code".
     pub mode: String,
+    /// Milliseconds from the moment recording stopped (key release / stop
+    /// command) to the moment the text was handed to insertion or returned to
+    /// the `listen` caller. `None` when there was no stop to measure from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+}
+
+/// Real-time factor of a transcription: model wall time / audio duration.
+/// 0.0 for empty audio.
+pub fn asr_rtf(total_asr: Duration, audio_secs: f64) -> f64 {
+    if audio_secs > 0.0 {
+        total_asr.as_secs_f64() / audio_secs
+    } else {
+        0.0
+    }
 }
 
 impl Default for HistoryEntry {
@@ -42,6 +58,7 @@ impl Default for HistoryEntry {
             rtf: 0.0,
             clean_text: String::new(),
             mode: "clean".to_string(),
+            latency_ms: None,
         }
     }
 }
@@ -105,6 +122,24 @@ mod tests {
         assert_eq!(entry.raw_text, "hello");
         assert_eq!(entry.clean_text, "");
         assert_eq!(entry.mode, "clean");
+        assert_eq!(entry.latency_ms, None);
+    }
+
+    #[test]
+    fn latency_round_trips_and_is_omitted_when_unknown() {
+        let entry = HistoryEntry { latency_ms: Some(530), ..Default::default() };
+        let json = serde_json::to_string(&entry).unwrap();
+        let parsed: HistoryEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.latency_ms, Some(530));
+
+        let json = serde_json::to_string(&HistoryEntry::default()).unwrap();
+        assert!(!json.contains("latency_ms"), "{json}");
+    }
+
+    #[test]
+    fn rtf_is_model_time_over_audio_time() {
+        assert!((asr_rtf(Duration::from_secs(3), 30.0) - 0.1).abs() < 1e-12);
+        assert_eq!(asr_rtf(Duration::from_secs(3), 0.0), 0.0);
     }
 
     #[test]
@@ -117,6 +152,7 @@ mod tests {
             rtf: 0.2,
             clean_text: "getUser()".to_string(),
             mode: "code".to_string(),
+            latency_ms: None,
         };
         let json = serde_json::to_string(&entry).unwrap();
         let parsed: HistoryEntry = serde_json::from_str(&json).unwrap();

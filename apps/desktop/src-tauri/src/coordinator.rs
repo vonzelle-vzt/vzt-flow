@@ -47,6 +47,8 @@ pub enum CoordinatorMsg {
         /// be saved for recovery instead of vanishing.
         samples: Vec<f32>,
         stats: AudioStats,
+        /// When the recording stopped, for the history row's latency.
+        stopped_at: Instant,
     },
     /// The cleanup pipeline (LLM or timeout/fallback) finished; carries
     /// everything needed to paste + log history.
@@ -508,6 +510,7 @@ struct PendingRollingFinal {
     profile: ProfileRule,
     listen_reply: Option<Sender<Result<ListenOutcome, String>>>,
     epoch: u64,
+    stopped_at: Instant,
 }
 
 /// Action a hold-key *release* resolves to. Pure so the tap-vs-hold decision
@@ -606,6 +609,10 @@ pub(crate) struct DictationMeta {
     partial: bool,
     stats: AudioStats,
     audio_saved: bool,
+    /// Summed speech-model time, excluding model load.
+    asr_time: Duration,
+    /// When the recording stopped; `None` if there was no stop to measure from.
+    stopped_at: Option<Instant>,
 }
 
 /// Whether a finished dictation's audio should be written to the recovery
@@ -890,6 +897,7 @@ fn run_coordinator(
                 overlay::emit_overlay(&app, overlay::recording_event(level, elapsed, max_secs));
             }
             CoordinatorMsg::Audio(AudioReply::Stopped { samples, duration, capped, auto_stopped_silence }) => {
+                let stopped_at = Instant::now();
                 if capped {
                     // The worker auto-stopped at the max-duration cap while the
                     // key may still be physically held. Reset the mode flag and
@@ -941,6 +949,7 @@ fn run_coordinator(
                         profile,
                         listen_reply,
                         epoch: rolling_epoch,
+                        stopped_at,
                     });
                     continue;
                 }
@@ -986,6 +995,7 @@ fn run_coordinator(
                             listen_reply,
                             samples: kept,
                             stats,
+                            stopped_at,
                         });
                     }
                 });
@@ -1162,9 +1172,9 @@ fn run_coordinator(
                             }
                         }
                     }
-                    RollingOutput::Final { raw_text, audio_duration, chunks, failed_chunks, partial, stats, audio } => {
+                    RollingOutput::Final { raw_text, audio_duration, chunks, failed_chunks, partial, stats, asr_time, audio } => {
                         let pending_epoch = pending_rolling.as_ref().map(|p| p.epoch);
-                        let mut meta = DictationMeta { chunks, failed_chunks, partial, stats, audio_saved: false };
+                        let mut meta = DictationMeta { chunks, failed_chunks, partial, stats, asr_time, ..Default::default() };
                         if should_save_recovery(raw_text.trim().is_empty(), &meta) {
                             meta.audio_saved = save_recovery_audio(&audio);
                         }
@@ -1173,6 +1183,7 @@ fn run_coordinator(
                             FinalRoute::Pipeline => {
                                 rolling_preview.clear();
                                 if let Some(p) = pending_rolling.take() {
+                                    meta.stopped_at = Some(p.stopped_at);
                                     run_pipeline(
                                         &app,
                                         raw_text,
@@ -1244,10 +1255,16 @@ fn run_coordinator(
             CoordinatorMsg::RecoverLastRecording => {
                 spawn_recovery(&app, model_cmd_tx.clone());
             }
-            CoordinatorMsg::TranscribeResult { result, audio_duration, app_bundle_id, profile, listen_reply, samples, stats } => {
+            CoordinatorMsg::TranscribeResult { result, audio_duration, app_bundle_id, profile, listen_reply, samples, stats, stopped_at } => {
                 match result {
                     Ok(transcript) => {
-                        let mut meta = DictationMeta { chunks: 1, stats, ..Default::default() };
+                        let mut meta = DictationMeta {
+                            chunks: 1,
+                            stats,
+                            asr_time: transcript.asr_time,
+                            stopped_at: Some(stopped_at),
+                            ..Default::default()
+                        };
                         if should_save_recovery(transcript.text.trim().is_empty(), &meta) {
                             meta.audio_saved = save_recovery_audio(&samples);
                         }
@@ -1656,6 +1673,10 @@ fn finalize_dictation(
 
     *state.last_transcript.lock_or_recover() = Some(final_text.clone());
 
+    // Release-to-text latency ends here, as the text is handed over — before
+    // the paste itself and its verification delays.
+    let latency_ms = meta.stopped_at.map(|t| t.elapsed().as_millis() as u64);
+
     // A daemon `listen` command never pastes — it hands the text back over
     // the socket instead. Everything else (history logging, overlay
     // Done flash, state reset) is identical to a normal dictation.
@@ -1679,9 +1700,10 @@ fn finalize_dictation(
         app: app_bundle_id,
         raw_text: raw_text.to_string(),
         duration_s: audio_duration.as_secs_f64(),
-        rtf: 0.0, // logged to stderr by the model manager; not recomputed here
+        rtf: history::asr_rtf(meta.asr_time, audio_duration.as_secs_f64()),
         clean_text: final_text.clone(),
         mode: mode_label.to_string(),
+        latency_ms,
     };
     if let Err(e) = history::append(&entry) {
         eprintln!("[vzt-flow] failed to append history: {e}");
@@ -2245,6 +2267,7 @@ mod tests {
             partial: true,
             stats: AudioStats { peak: 0.4123, speech_secs: 58.34, duration_secs: 70.0 },
             audio_saved: true,
+            ..Default::default()
         };
         let line = format_outcome_line("partial", Some("timeout"), Duration::from_secs_f64(70.06), &meta, 812);
         for field in [

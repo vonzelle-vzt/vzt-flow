@@ -171,6 +171,7 @@ pub fn assemble(plans: &[ChunkPlan], transcripts: &[Transcript], sample_rate: u3
     Transcript {
         text: out_text,
         segments: if any_segments { Some(out_segments) } else { None },
+        asr_time: Default::default(),
     }
 }
 
@@ -477,7 +478,7 @@ mod tests {
     // ---- assemble (shared by transcribe_long and the rolling path) ----
 
     fn t(text: &str) -> Transcript {
-        Transcript { text: text.to_string(), segments: None }
+        Transcript { text: text.to_string(), segments: None, asr_time: Default::default() }
     }
 
     #[test]
@@ -511,8 +512,8 @@ mod tests {
             ChunkPlan { start: SAMPLE_RATE as usize, len: SAMPLE_RATE as usize, needs_dedup: false },
         ];
         let transcripts = vec![
-            Transcript { text: "one".into(), segments: Some(vec![TranscriptSegment { start: 0.0, end: 0.5, text: "one".into() }]) },
-            Transcript { text: "two".into(), segments: Some(vec![TranscriptSegment { start: 0.0, end: 0.5, text: "two".into() }]) },
+            Transcript { text: "one".into(), segments: Some(vec![TranscriptSegment { start: 0.0, end: 0.5, text: "one".into() }]), asr_time: Default::default() },
+            Transcript { text: "two".into(), segments: Some(vec![TranscriptSegment { start: 0.0, end: 0.5, text: "two".into() }]), asr_time: Default::default() },
         ];
         let out = assemble(&plans, &transcripts, SAMPLE_RATE);
         let segs = out.segments.expect("segments present");

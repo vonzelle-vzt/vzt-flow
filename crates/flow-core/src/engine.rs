@@ -24,6 +24,9 @@ pub struct TranscriptSegment {
 pub struct Transcript {
     pub text: String,
     pub segments: Option<Vec<TranscriptSegment>>,
+    /// Wall time the model spent producing this, excluding model load. Stamped
+    /// by the model manager; zero from the engine and from assembled results.
+    pub asr_time: std::time::Duration,
 }
 
 /// Engine-agnostic transcription trait. Implementations own their model
@@ -83,6 +86,7 @@ impl Transcriber for ParakeetTranscriber {
         Ok(Transcript {
             text: result.text,
             segments,
+            asr_time: Default::default(),
         })
     }
 }
