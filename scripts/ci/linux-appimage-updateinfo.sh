@@ -26,7 +26,7 @@ REPO_OWNER="vonzelle-vzt"
 REPO_NAME="vzt-flow"
 
 DIR="$(cd "$DIR" && pwd)"
-SRC="$(find "$DIR" -maxdepth 1 -name '*.AppImage' | head -n1)"
+SRC="$(find "$DIR" -maxdepth 1 -name '*.AppImage' ! -name 'linuxdeploy*' | head -n1)"
 [ -n "$SRC" ] || { echo "::error::no .AppImage in $DIR" >&2; exit 1; }
 
 BASE="$(basename "$SRC")"
