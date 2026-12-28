@@ -197,7 +197,7 @@ fn transcribe_paced_with(
         }
         transcripts.push(text.unwrap_or_else(|| {
             failed += 1;
-            Transcript { text: String::new(), segments: None }
+            Transcript { text: String::new(), segments: None, words: None }
         }));
     }
     let assembled = chunking::assemble(&plans, &transcripts, SAMPLE_RATE);
@@ -306,7 +306,7 @@ mod tests {
                 if fail_first == Some(idx) && !is_retry {
                     let _ = reply.send(Err("boom".into()));
                 } else {
-                    let _ = reply.send(Ok(Transcript { text: format!("c{}", idx + 1), segments: None }));
+                    let _ = reply.send(Ok(Transcript { text: format!("c{}", idx + 1), segments: None, words: None }));
                 }
             }
             lens

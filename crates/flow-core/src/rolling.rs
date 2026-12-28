@@ -707,7 +707,7 @@ impl Worker {
                         String::new()
                     }
                 };
-                Transcript { text, segments: None }
+                Transcript { text, segments: None, words: None }
             })
             .collect();
         (chunking::assemble(&self.plans, &transcripts, SAMPLE_RATE).text, failed)
@@ -1007,7 +1007,7 @@ mod tests {
                     panic!("the rolling worker must only send bounded chunks");
                 };
                 calls2.lock().unwrap().push(samples.len());
-                let ok = |t: &str| Ok(Transcript { text: t.to_string(), segments: None });
+                let ok = |t: &str| Ok(Transcript { text: t.to_string(), segments: None, words: None });
                 match script(n, &samples) {
                     Answer::Text(t) => {
                         let _ = reply.send(ok(t));

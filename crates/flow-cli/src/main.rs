@@ -30,6 +30,11 @@ enum Commands {
         /// Run the transcript through cleanup/code-mode: raw|clean|polish|code.
         #[arg(long, alias = "clean")]
         mode: Option<String>,
+        /// Emit one JSON object on stdout instead of the human report, with
+        /// word-level timings: {text, raw, duration_s, words[], segments[]}.
+        /// For tools that cut or caption against the transcript.
+        #[arg(long)]
+        json: bool,
     },
     /// Live-transcribe a meeting (Zoom/Meet/Teams) fully locally: captures
     /// system/app audio (the other participants) and your microphone at once,
@@ -148,7 +153,7 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Listen { mode, max_secs } => commands::listen::run(mode, max_secs),
-        Commands::Transcribe { file, mode } => commands::transcribe::run(&file, mode.as_deref()),
+        Commands::Transcribe { file, mode, json } => commands::transcribe::run(&file, mode.as_deref(), json),
         Commands::Meeting { title, out, interview, notes, no_pdf, pdf_dir, action } => match action {
             Some(MeetingAction::List { n }) => commands::meeting::list(n),
             None => commands::meeting::run(title, out, interview, notes, no_pdf, pdf_dir),
