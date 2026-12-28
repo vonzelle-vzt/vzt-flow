@@ -1065,8 +1065,12 @@ mod tests {
         // must keep waiting and deliver the whole take, not a partial.
         let loading = Arc::new(AtomicBool::new(true));
         let l2 = loading.clone();
+        // The flag drops at 1.7s and the answer lands at 1.8s, so the 600ms
+        // window that starts when the flag drops has ~500ms of slack. At
+        // 1.5s it had ~300ms, and the test failed once on a busy CI runner
+        // (v0.3.8 macOS build) when the answering thread overslept.
         thread::spawn(move || {
-            thread::sleep(Duration::from_millis(1500));
+            thread::sleep(Duration::from_millis(1700));
             l2.store(false, Ordering::Relaxed);
         });
         let (engine, _) = fake_engine(|_, _| Answer::After(Duration::from_millis(1800), "all of it"));

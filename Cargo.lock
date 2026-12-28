@@ -1523,7 +1523,7 @@ dependencies = [
 
 [[package]]
 name = "flow-cli"
-version = "0.3.8"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1537,7 +1537,7 @@ dependencies = [
 
 [[package]]
 name = "flow-core"
-version = "0.3.8"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5744,7 +5744,7 @@ dependencies = [
 
 [[package]]
 name = "vzt-flow-desktop"
-version = "0.3.8"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "arboard",
