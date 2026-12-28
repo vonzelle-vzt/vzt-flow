@@ -14,6 +14,7 @@ export interface HistoryEntry {
   rtf: number;
   clean_text: string;
   mode: string;
+  latency_ms?: number;
 }
 
 function historyPath(): string {

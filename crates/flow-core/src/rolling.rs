@@ -292,6 +292,10 @@ pub enum RollingOutput {
         partial: bool,
         /// Signal statistics over the whole recording.
         stats: AudioStats,
+        /// Summed model wall time of every answered transcription (chunks,
+        /// retries, re-split halves and tail), excluding model load. Chunks the
+        /// watchdog abandoned are not in it.
+        asr_time: Duration,
         /// Every sample of the recording (16 kHz mono), so the caller can save
         /// it for recovery when the transcript is incomplete.
         audio: Vec<f32>,
@@ -447,6 +451,7 @@ pub fn spawn_rolling_worker_with(
                                 failed_chunks: w.plans.len(),
                                 partial: true,
                                 stats: AudioStats::from_samples(&audio, SAMPLE_RATE),
+                                asr_time: w.asr_time,
                                 audio,
                             });
                         }
@@ -502,6 +507,8 @@ struct Worker {
     slots: Vec<Slot>,
     /// Any result (success or error) has arrived, i.e. the model is loaded.
     any_answer: bool,
+    /// Running total of [`Transcript::asr_time`] over every answer.
+    asr_time: Duration,
 }
 
 impl Worker {
@@ -515,6 +522,7 @@ impl Worker {
             plans: Vec::new(),
             slots: Vec::new(),
             any_answer: false,
+            asr_time: Duration::ZERO,
         }
     }
 
@@ -585,6 +593,9 @@ impl Worker {
     /// finished with words (for the live preview).
     fn on_result(&mut self, (idx, part, r): ChunkResult) -> Option<String> {
         self.any_answer = true;
+        if let Ok(t) = &r {
+            self.asr_time += t.asr_time;
+        }
         let chunk_no = idx + 1;
         match (part, self.slots.get(idx)?) {
             (Part::Whole, Slot::Whole { attempt }) => {
@@ -707,7 +718,7 @@ impl Worker {
                         String::new()
                     }
                 };
-                Transcript { text, segments: None, words: None }
+                Transcript { text, segments: None, words: None, asr_time: Duration::ZERO }
             })
             .collect();
         (chunking::assemble(&self.plans, &transcripts, SAMPLE_RATE).text, failed)
@@ -781,6 +792,7 @@ impl Worker {
             failed_chunks,
             partial: timed_out,
             stats,
+            asr_time: self.asr_time,
             audio,
         });
         if !timed_out {
@@ -969,6 +981,9 @@ mod tests {
         After(Duration, &'static str),
     }
 
+    /// Model time the fake engine reports for every successful answer.
+    const FAKE_ASR_TIME: Duration = Duration::from_millis(250);
+
     /// Speech-level (RMS ≈ 0.07) deterministic noise, distinct per sample
     /// index so chunks of equal length are still distinguishable.
     fn speech(n_secs: f32, seed: u32) -> Vec<f32> {
@@ -1007,7 +1022,9 @@ mod tests {
                     panic!("the rolling worker must only send bounded chunks");
                 };
                 calls2.lock().unwrap().push(samples.len());
-                let ok = |t: &str| Ok(Transcript { text: t.to_string(), segments: None, words: None });
+                let ok = |t: &str| {
+                    Ok(Transcript { text: t.to_string(), segments: None, words: None, asr_time: FAKE_ASR_TIME })
+                };
                 match script(n, &samples) {
                     Answer::Text(t) => {
                         let _ = reply.send(ok(t));
@@ -1120,6 +1137,25 @@ mod tests {
                 }
                 Ok(_) => continue,
                 Err(e) => panic!("no Final within {within:?} ({e}) — the take was stranded"),
+            }
+        }
+    }
+
+    #[test]
+    fn final_sums_the_model_time_of_every_chunk_and_the_tail() {
+        let (engine, _) = fake_engine(|_, _| Answer::Text("x"));
+        let (out_tx, out) = mpsc::channel();
+        let rin = spawn_rolling_worker_with(quick_cfg(), engine, out_tx);
+        record(&rin, &out, &forty_seconds_one_cut(), 1);
+        rin.send(RollingInput::Finish).unwrap();
+        loop {
+            match out.recv_timeout(Duration::from_secs(10)).expect("no Final") {
+                RollingOutput::Final { asr_time, chunks, .. } => {
+                    assert_eq!(chunks, 2);
+                    assert_eq!(asr_time, FAKE_ASR_TIME * 2);
+                    break;
+                }
+                _ => continue,
             }
         }
     }

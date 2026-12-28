@@ -20,6 +20,7 @@ struct JsonOutput<'a> {
     /// Pre-cleanup model output, dictionary-corrected.
     raw: &'a str,
     duration_s: f64,
+    rtf: f64,
     /// Sentence-ish spans, regrouped from `words`.
     segments: &'a [TranscriptSegment],
     /// One entry per word, in absolute seconds from the start of the file.
@@ -87,6 +88,7 @@ pub fn run(file: &Path, mode: Option<&str>, json: bool) -> Result<()> {
             text: &final_text,
             raw: &corrected,
             duration_s: duration.as_secs_f64(),
+            rtf,
             segments: &segments,
             words: &words,
         };
