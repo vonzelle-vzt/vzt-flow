@@ -13,7 +13,7 @@
 > **Status: EXPERIMENTAL — compiles and is CI-tested, never run on real Linux
 > hardware.** The Linux build is compiled *and* unit-tested by CI
 > (`.github/workflows/build.yml`'s `linux` job runs `cargo test --release
-> --workspace` and `cargo tauri build` on `ubuntu-latest` for every push/PR to
+> --workspace` and `cargo tauri build` on `ubuntu-22.04` for every push/PR to
 > `main`, producing a `.deb` and an `.AppImage`), but all development happens
 > on a macOS machine. Everything below is either verified directly against the
 > code / a crate's source (marked as such) or an honest "this is what the code
@@ -71,6 +71,12 @@ security-model constraint, not a bug we can paper over.
   case even when auto-paste silently fails.
 
 ## Runtime dependencies
+
+**Minimum glibc 2.35** — Ubuntu 22.04+, Debian 12+, Fedora 36+. The `.deb` and
+`.AppImage` are built on Ubuntu 22.04 and link Microsoft's official onnxruntime
+1.24.2 shared library, which is bundled (`usr/lib/libonnxruntime.so.1` in the
+AppImage, `/usr/lib/vzt-flow/` in the `.deb`, `lib/` in the CLI tarball). CI
+fails the build if anything bundled needs glibc > 2.35 or GLIBCXX > 3.4.30.
 
 The desktop app is a Tauri 2 (WebKitGTK) menu-bar app. On a fresh desktop
 install you need:
@@ -135,6 +141,25 @@ gh run download <run-id> --name vzt-flow-linux-x64-bundles --dir ./vzt-flow-linu
 Then `sudo apt-get install -y ./vzt-flow-linux/*.deb`, or `chmod +x
 ./vzt-flow-linux/*.AppImage && ./vzt-flow-linux/*.AppImage`.
 
+### Updating the AppImage in place
+
+Release AppImages (`VZT.Flow_<version>_amd64.AppImage`) embed
+[AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate)
+information and ship a matching `VZT.Flow_<version>_amd64.AppImage.zsync` next
+to them on the Releases page. To update, download `appimageupdatetool` and run
+it on your existing file; it fetches only the changed blocks:
+
+```bash
+./appimageupdatetool-x86_64.AppImage VZT.Flow_*_amd64.AppImage
+```
+
+The embedded string (check with `./VZT.Flow_*_amd64.AppImage
+--appimage-updateinformation`) is
+`gh-releases-zsync|vonzelle-vzt|vzt-flow|latest|VZT.Flow_*_amd64.AppImage.zsync`.
+CI repacks Tauri's AppImage with a pinned `appimagetool` to add this
+(`scripts/ci/linux-appimage-updateinfo.sh`); the runtime is unchanged (already
+the type2 runtime), so `libfuse2` is still needed to run the AppImage.
+
 Tagged releases (`v*`) additionally ship a standalone CLI tarball
 (`vzt-flow-cli-linux-x86_64.tar.gz`: the `flow` binary + the MCP server),
 mirroring the macOS tarball layout.
@@ -150,6 +175,13 @@ sudo apt-get install -y \
 cargo build --release -p flow-cli
 ./target/release/flow doctor
 ./target/release/flow models download parakeet-v3
+
+# Optional on glibc >= 2.38 (ort-sys downloads its own onnxruntime). On older
+# systems (Ubuntu 22.04) fetch Microsoft's official build first; this exports
+# ORT_LIB_PATH / ORT_PREFER_DYNAMIC_LINK / LD_LIBRARY_PATH for CI, so locally set
+# them yourself from the extracted tarball's lib/ dir. It also stages the .so for the .deb.
+scripts/ci/linux-onnxruntime.sh
+export ORT_LIB_PATH=/tmp/onnxruntime/lib ORT_PREFER_DYNAMIC_LINK=1 LD_LIBRARY_PATH=/tmp/onnxruntime/lib
 
 cd apps/desktop && npm install && cargo install tauri-cli --version "^2"
 cargo tauri build --target x86_64-unknown-linux-gnu

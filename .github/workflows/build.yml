@@ -315,7 +315,13 @@ jobs:
   # runtime, and the hold-to-talk hotkey uses tauri-plugin-global-shortcut's
   # X11 backend (Wayland is degraded to XWayland-only / tray-toggle).
   linux:
-    runs-on: ubuntu-latest
+    # glibc 2.35 baseline: the AppImage catalog wants the oldest supported Ubuntu
+    # LTS, and everything bundled (GTK/WebKit/libc symbols) inherits this runner's
+    # glibc. The 22.04 image retires 2027-04-17: before then move this job into an
+    # `ubuntu:22.04` container (same apt package set). onnxruntime comes from
+    # Microsoft's official build (scripts/ci/linux-onnxruntime.sh), because the
+    # prebuilt one ort-sys downloads needs glibc 2.38 and cannot link here.
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -324,7 +330,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
-          key: x86_64-unknown-linux-gnu
+          key: x86_64-unknown-linux-gnu-ubuntu2204
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -343,6 +349,8 @@ jobs:
             libxdo-dev \
             libssl-dev \
             libgtk-3-dev
+      - name: Install official onnxruntime (glibc-2.35-compatible, dynamic link)
+        run: scripts/ci/linux-onnxruntime.sh
       - name: Install frontend/MCP dependencies
         run: |
           npm ci --prefix apps/desktop
@@ -354,9 +362,131 @@ jobs:
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
 
+      - name: Seed tauri AppRun cache with 0755 (tauri#16155)
+        # tauri-bundler caches AppRun-x86_64 with mode 0770 (root-only on a
+        # fresh runner), and linuxdeploy copies it into the AppImage as
+        # AppRun.wrapped -- non-root users then get "Permission denied".
+        # Pre-seeding the cache makes the bundler skip its own download.
+        run: |
+          dir="${XDG_CACHE_HOME:-$HOME/.cache}/tauri"; mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/AppRun-x86_64" https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 0755 "$dir/AppRun-x86_64"
+
       - name: tauri build (x64, .deb + .AppImage)
         working-directory: apps/desktop
         run: cargo tauri build --target x86_64-unknown-linux-gnu
+
+      - name: Embed AppImage update information + generate .zsync
+        # Tauri has no update-info knob: repack the built AppImage with a pinned
+        # appimagetool (-u), renaming it to the dot form GitHub publishes so the
+        # embedded zsync name matches the release asset. Runs BEFORE the gates so
+        # the permission / glibc / smoke steps check the FINAL file.
+        run: scripts/ci/linux-appimage-updateinfo.sh target/x86_64-unknown-linux-gnu/release/bundle/appimage
+
+      - name: Verify AppImage permissions
+        # Inspect the modes STORED in the squashfs (unsquashfs -ll), not an
+        # --appimage-extract tree: extraction as a normal user rewrites directory
+        # modes to 0700, which says nothing about what users get when it mounts.
+        run: |
+          set -eu
+          sudo apt-get install -y squashfs-tools
+          APPIMAGE=$(find "$PWD/target/x86_64-unknown-linux-gnu/release/bundle/appimage" -name '*.AppImage' | head -n1)
+          if [ -z "$APPIMAGE" ]; then
+            echo "::error::No .AppImage found under bundle/appimage"
+            exit 1
+          fi
+          chmod +x "$APPIMAGE"
+          echo "APPIMAGE=$APPIMAGE" >> "$GITHUB_ENV"
+          OFFSET=$("$APPIMAGE" --appimage-offset)
+          unsquashfs -o "$OFFSET" -ll "$APPIMAGE" > "$RUNNER_TEMP/appimage-listing.txt"
+          echo "Launcher files (stored modes):"
+          grep -E ' squashfs-root/(AppRun|AppRun\.wrapped|usr/bin/[^/]+)$' "$RUNNER_TEMP/appimage-listing.txt" || true
+          # Column 1 is the mode string (e.g. drwxr-xr-x); chars 8-10 are "other".
+          # Fail on: any dir/file without other-read, any dir without other-exec,
+          # and AppRun / AppRun.wrapped / usr/bin/* without other-exec.
+          bad=$(awk '
+            { m=$1; t=substr(m,1,1); if (t=="l") next
+              path=$0; sub(/^[^ ]+ +[^ ]+ +[0-9]+ +[0-9-]+ +[0-9:]+ +/, "", path)
+              orb=substr(m,8,1); oxb=substr(m,10,1); isx=(oxb=="x"||oxb=="t"||oxb=="s")
+              if (orb!="r") print "no other-read:  " m " " path
+              else if (t=="d" && !isx) print "no other-exec:  " m " " path
+              else if (t=="-" && !isx && (path ~ /squashfs-root\/AppRun(\.wrapped)?$/ || path ~ /squashfs-root\/usr\/bin\//)) print "no other-exec:  " m " " path
+            }' "$RUNNER_TEMP/appimage-listing.txt")
+          if [ -n "$bad" ]; then
+            echo "::error::AppImage entries not accessible to other users (non-root users cannot launch it):"
+            echo "$bad" | head -50
+            exit 1
+          fi
+          echo "AppImage permission gate passed"
+
+      - name: Verify glibc floor (max GLIBC 2.35, GLIBCXX 3.4.30) and bundled onnxruntime
+        run: |
+          set -eu
+          sudo rm -rf "$RUNNER_TEMP/gate"; mkdir -p "$RUNNER_TEMP/gate"
+          sudo unsquashfs -q -o "$("$APPIMAGE" --appimage-offset)" -d "$RUNNER_TEMP/gate/appimage" "$APPIMAGE" >/dev/null
+          echo "== AppImage =="
+          ls -l "$RUNNER_TEMP"/gate/appimage/usr/lib/libonnxruntime.so* \
+            || { echo "::error::libonnxruntime.so* not bundled in the AppImage"; exit 1; }
+          scripts/ci/linux-glibc-gate.sh "$RUNNER_TEMP/gate/appimage"
+          DEB=$(find "$PWD/target/x86_64-unknown-linux-gnu/release/bundle/deb" -name '*.deb' | head -n1)
+          echo "== $DEB =="
+          dpkg-deb -c "$DEB" | grep -E 'usr/bin/|libonnxruntime' \
+            || { echo "::error::deb is missing binary or libonnxruntime"; exit 1; }
+          dpkg-deb -x "$DEB" "$RUNNER_TEMP/gate/deb"
+          test -f "$RUNNER_TEMP/gate/deb/usr/lib/vzt-flow/libonnxruntime.so.1"
+          scripts/ci/linux-glibc-gate.sh "$RUNNER_TEMP/gate/deb"
+          echo "== rpath of the desktop binary =="
+          readelf -d "$RUNNER_TEMP/gate/deb/usr/bin/vzt-flow-desktop" | grep -E 'RPATH|RUNPATH|NEEDED.*onnx'
+
+      - name: Smoke-launch AppImage as non-root
+        run: |
+          sudo apt-get install -y xvfb dbus dbus-x11
+          # Extract as root (like the catalog's root-owned AppDir) so the stored
+          # modes are preserved exactly.
+          # unsquashfs as root keeps the stored modes exactly (the same modes the
+          # gate checked and the catalog's mount sees); the runtime's own
+          # --appimage-extract does not preserve directory modes.
+          sudo rm -rf /opt/vzt-extract; sudo mkdir -m 0755 /opt/vzt-extract
+          sudo unsquashfs -q -o "$("$APPIMAGE" --appimage-offset)" -d /opt/vzt-extract/squashfs-root "$APPIMAGE" >/dev/null
+          ls -ld /opt/vzt-extract/squashfs-root
+          ls -l /opt/vzt-extract/squashfs-root/AppRun /opt/vzt-extract/squashfs-root/AppRun.wrapped
+          sudo useradd -m smoke
+          LOG=/tmp/smoke-launch.log
+          : > "$LOG"; chmod 666 "$LOG"
+          set +e
+          # A private XDG_RUNTIME_DIR: the runner's own one belongs to another uid.
+          sudo -u smoke -H env -u XDG_RUNTIME_DIR xvfb-run -a dbus-run-session -- /opt/vzt-extract/squashfs-root/AppRun >"$LOG" 2>&1 &
+          sleep 12
+          if pgrep -u smoke -f vzt-flow-desktop >/dev/null; then
+            echo "App still running after 12s as non-root user: OK"
+            RC=0
+          else
+            RC=1
+            echo "::error::AppImage died within 12s when launched as a non-root user"
+            echo "----- captured output -----"
+            cat "$LOG"
+            namei -l /opt/vzt-extract/squashfs-root/AppRun || true
+          fi
+          sudo pkill -u smoke || true
+          exit $RC
+
+      - name: Smoke-launch extracted AppImage in a clean ubuntu:22.04 container
+        # The host step above runs on 22.04 but with GTK/WebKit -dev packages
+        # installed system-wide, which can mask a missing bundled lib. A bare
+        # jammy container with only xvfb/dbus/alsa/appindicator proves the
+        # bundled GTK/WebKit + onnxruntime are what actually load.
+        run: |
+          docker run --rm -v /opt/vzt-extract:/opt/vzt-extract:ro ubuntu:22.04 bash -euc '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends xvfb xauth procps dbus dbus-x11 libasound2 libayatana-appindicator3-1 ca-certificates >/dev/null
+            ldd --version | head -1
+            useradd -m smoke
+            su smoke -c "cd ~ && env -u XDG_RUNTIME_DIR xvfb-run -a dbus-run-session -- /opt/vzt-extract/squashfs-root/AppRun >/tmp/smoke.log 2>&1 &
+              sleep 12
+              if pgrep -u smoke -f vzt-flow-desktop >/dev/null; then echo \"still running after 12s in ubuntu:22.04: OK\"; exit 0; fi
+              echo \"DIED within 12s\"; cat /tmp/smoke.log; exit 1"
+          '
 
       - name: Locate deb/AppImage artifacts
         id: find_installers
@@ -366,7 +496,7 @@ jobs:
           # was invoked from apps/desktop.
           mkdir -p ci-artifacts
           find target/x86_64-unknown-linux-gnu/release/bundle \
-            \( -name '*.deb' -o -name '*.AppImage' \) -exec cp {} ci-artifacts/ \;
+            \( -name '*.deb' -o -name '*.AppImage' -o -name '*.AppImage.zsync' \) -exec cp {} ci-artifacts/ \;
           echo "Linux bundle artifacts (name + size):"
           ls -la ci-artifacts
           if [ -z "$(ls -A ci-artifacts)" ]; then

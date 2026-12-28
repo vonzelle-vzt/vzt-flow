@@ -347,7 +347,12 @@ fn drain_into(mailbox: &mut Mailbox, cmd_rx: &mpsc::Receiver<CleanupCommand>) ->
 /// thread has already been **joined** — see [`await_generation`].
 enum Outcome {
     Finished(anyhow::Result<String>),
-    Deadline,
+    /// The deadline passed (or the caller cancelled). Carries whatever the
+    /// generation handed back within [`CANCEL_GRACE`] of being told to stop.
+    /// Only a `Clean` may use it: `CleanupProvider::clean` promises that a
+    /// non-empty result is complete text, while a cancelled `generate_raw`
+    /// returns whatever it had decoded, cut off mid-sentence.
+    Deadline(Option<anyhow::Result<String>>),
     Preempted,
 }
 
@@ -356,8 +361,8 @@ enum Outcome {
 /// mailbox so a more urgent arrival can take the model away.
 ///
 /// Three exits, and **all three join `handle`**: the generation replied; the
-/// deadline passed (cancel → [`CANCEL_GRACE`] → join, exactly the pre-
-/// scheduler behaviour); or something strictly more urgent than `in_flight`
+/// deadline passed (cancel → [`CANCEL_GRACE`] → join, passing along anything
+/// it returned in that window); or something strictly more urgent than `in_flight`
 /// arrived and `preemptible` is set (cancel → [`PREEMPT_GRACE`] → join). The
 /// grace periods are courtesies that let the thread hand back its result on
 /// its own; the join is unconditional either way (gotcha (e)).
@@ -378,11 +383,9 @@ fn await_generation(
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() || external_cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             // Deadline hit: ask the worker to stop, give it a short grace
-            // period to notice and send its (now-irrelevant) result, which we
-            // discard — then join below.
+            // period to notice and hand back what it has — then join below.
             cancel.store(true, Ordering::Relaxed);
-            let _ = gen_rx.recv_timeout(CANCEL_GRACE);
-            break Outcome::Deadline;
+            break Outcome::Deadline(gen_rx.recv_timeout(CANCEL_GRACE).ok());
         }
         // Never overshoot the deadline by up to a slice: the last wait is
         // whatever is actually left of it.
@@ -418,6 +421,81 @@ fn await_generation(
     // cancel-check fires).
     let _ = handle.join();
     outcome
+}
+
+/// Runs one dictation cleanup on a worker thread raced against `timeout_ms`,
+/// through [`await_generation`] — which always joins that thread before
+/// returning (gotcha e: a detached llama.cpp thread can outlive the deadline
+/// holding a live Metal context) — and turns the outcome into the text to
+/// paste.
+#[allow(clippy::too_many_arguments)]
+fn run_clean_with_deadline(
+    p: Arc<dyn CleanupProvider>,
+    raw: String,
+    mode: Mode,
+    ctx: CleanupContext,
+    timeout_ms: u64,
+    mailbox: &mut Mailbox,
+    cmd_rx: &mpsc::Receiver<CleanupCommand>,
+    disconnected: &mut bool,
+) -> CleanupResult {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (gen_tx, gen_rx) = mpsc::channel();
+    let raw_for_gen = raw.clone();
+    let cancel_for_gen = cancel.clone();
+    let handle = std::thread::spawn(move || {
+        let result = p.clean(&raw_for_gen, mode, &ctx, &cancel_for_gen);
+        let _ = gen_tx.send(result);
+    });
+
+    let outcome = await_generation(
+        &gen_rx,
+        handle,
+        &cancel,
+        None,
+        Instant::now() + Duration::from_millis(timeout_ms),
+        Priority::Interactive,
+        // A dictation is never preempted: the user is waiting on it, and
+        // nothing outranks Interactive. Stated explicitly rather than left to
+        // follow from the priority comparison.
+        false,
+        mailbox,
+        cmd_rx,
+        disconnected,
+    );
+
+    let (final_text, used_llm, log_msg) = match outcome {
+        Outcome::Finished(Ok(text)) if !text.trim().is_empty() => {
+            (text, true, format!("llm path won ({} mode)", mode.label()))
+        }
+        Outcome::Finished(Ok(_empty)) => (
+            raw,
+            false,
+            "llm produced no usable output; falling back to raw".to_string(),
+        ),
+        Outcome::Finished(Err(e)) => (raw, false, format!("generation failed ({e}); falling back to raw")),
+        // A long input is cleaned in segments, so what comes back after the
+        // deadline is complete text: the segments cleaned in time plus the
+        // rest raw (`clean()` never returns a truncated generation — see
+        // `CleanupProvider::clean`). Keep it; anything else falls back to raw.
+        Outcome::Deadline(Some(Ok(text))) if !text.trim().is_empty() => (
+            text,
+            true,
+            format!("{timeout_ms}ms deadline hit; kept the segments cleaned in time, the rest raw"),
+        ),
+        Outcome::Deadline(_) => (
+            raw,
+            false,
+            format!("{timeout_ms}ms deadline exceeded; cancelled generation and pasting raw"),
+        ),
+        // Unreachable while `preemptible` is false above. Handled as a raw
+        // fallback rather than with an `unreachable!()`, because a panic here
+        // would take the whole manager thread down and the hotkey would
+        // silently stop cleaning up (the shape of gotcha (i)).
+        Outcome::Preempted => (raw, false, "generation preempted; falling back to raw".to_string()),
+    };
+    eprintln!("[vzt-flow] cleanup: {log_msg}");
+    CleanupResult { text: final_text, used_llm }
 }
 
 /// Spawns the cleanup-lifecycle thread. Runs until `cmd_rx` disconnects.
@@ -531,66 +609,17 @@ fn spawn_with_loader(
                             continue;
                         };
 
-                        let cancel = Arc::new(AtomicBool::new(false));
-                        let (gen_tx, gen_rx) = mpsc::channel();
-                        let raw_for_gen = raw.clone();
-                        let cancel_for_gen = cancel.clone();
-                        let handle = std::thread::spawn(move || {
-                            let result = p.clean(&raw_for_gen, mode, &ctx, &cancel_for_gen);
-                            let _ = gen_tx.send(result);
-                        });
-
-                        let outcome = await_generation(
-                            &gen_rx,
-                            handle,
-                            &cancel,
-                            None,
-                            Instant::now() + Duration::from_millis(timeout_ms),
-                            Priority::Interactive,
-                            // A dictation is never preempted: the user is
-                            // waiting on it, and nothing outranks Interactive.
-                            // Stated explicitly rather than left to follow
-                            // from the priority comparison.
-                            false,
+                        let result = run_clean_with_deadline(
+                            p,
+                            raw,
+                            mode,
+                            ctx,
+                            timeout_ms,
                             &mut mailbox,
                             &cmd_rx,
                             &mut disconnected,
                         );
-
-                        let (final_text, used_llm, log_msg) = match outcome {
-                            Outcome::Finished(Ok(text)) if !text.trim().is_empty() => {
-                                (text, true, format!("llm path won ({} mode)", mode.label()))
-                            }
-                            Outcome::Finished(Ok(_empty)) => (
-                                raw.clone(),
-                                false,
-                                "llm produced no usable output; falling back to raw".to_string(),
-                            ),
-                            Outcome::Finished(Err(e)) => {
-                                (raw.clone(), false, format!("generation failed ({e}); falling back to raw"))
-                            }
-                            Outcome::Deadline => (
-                                raw.clone(),
-                                false,
-                                format!(
-                                    "{timeout_ms}ms deadline exceeded; cancelled generation and \
-                                     pasting raw"
-                                ),
-                            ),
-                            // Unreachable while `preemptible` is false above.
-                            // Handled as a raw fallback rather than with an
-                            // `unreachable!()`, because a panic here would
-                            // take the whole manager thread down and the
-                            // hotkey would silently stop cleaning up (the
-                            // shape of gotcha (i)).
-                            Outcome::Preempted => (
-                                raw.clone(),
-                                false,
-                                "generation preempted; falling back to raw".to_string(),
-                            ),
-                        };
-                        eprintln!("[vzt-flow] cleanup: {log_msg}");
-                        let _ = reply.send(CleanupResult { text: final_text, used_llm });
+                        let _ = reply.send(result);
                     }
                     Pick::Job(Job::Gen(pending)) => {
                         if pending.req.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -639,7 +668,8 @@ fn spawn_with_loader(
                             Outcome::Finished(Err(e)) => {
                                 let _ = reply.send(Err(e.to_string()));
                             }
-                            Outcome::Deadline => {
+                            // Any late text is truncated (see `Outcome`).
+                            Outcome::Deadline(_) => {
                                 let _ = reply.send(Ok(String::new()));
                             }
                             Outcome::Preempted => {
@@ -1057,6 +1087,114 @@ mod tests {
     fn deadline_never_panics_on_pathological_input() {
         let cfg = Config::default();
         assert_eq!(cleanup_deadline_ms(usize::MAX, &cfg), cfg.cleanup_timeout_max_ms);
+    }
+
+    /// Stands in for segmented cleanup under a deadline: works until cancelled,
+    /// then returns a *complete* text — the segments it finished, cleaned, and
+    /// the rest raw (which is `clean()`'s contract after this change: it never
+    /// returns a generation truncated mid-way).
+    struct SegmentedUntilCancelled;
+    impl CleanupProvider for SegmentedUntilCancelled {
+        fn clean(&self, raw: &str, _m: Mode, _c: &CleanupContext, cancel: &AtomicBool) -> anyhow::Result<String> {
+            while !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(format!("Cleaned first segment. {raw}"))
+        }
+    }
+
+    /// Returns nothing when cancelled — a single generation cut short.
+    struct EmptyWhenCancelled;
+    impl CleanupProvider for EmptyWhenCancelled {
+        fn clean(&self, _raw: &str, _m: Mode, _c: &CleanupContext, cancel: &AtomicBool) -> anyhow::Result<String> {
+            while !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(String::new())
+        }
+    }
+
+    /// Drives the production `Clean` path with an otherwise idle mailbox.
+    fn run_with_deadline(
+        p: Arc<dyn CleanupProvider>,
+        raw: String,
+        mode: Mode,
+        ctx: CleanupContext,
+        timeout_ms: u64,
+    ) -> CleanupResult {
+        let (_cmd_tx, cmd_rx) = mpsc::channel();
+        run_clean_with_deadline(p, raw, mode, ctx, timeout_ms, &mut Mailbox::default(), &cmd_rx, &mut false)
+    }
+
+    #[test]
+    fn segments_cleaned_before_the_deadline_are_kept() {
+        let r = run_with_deadline(
+            Arc::new(SegmentedUntilCancelled),
+            "rest of it raw".into(),
+            Mode::Clean,
+            CleanupContext::default(),
+            50,
+        );
+        assert!(r.used_llm, "the in-time segments were thrown away");
+        assert_eq!(r.text, "Cleaned first segment. rest of it raw");
+    }
+
+    #[test]
+    fn a_deadline_with_nothing_complete_still_pastes_raw() {
+        let r = run_with_deadline(
+            Arc::new(EmptyWhenCancelled),
+            "the raw words".into(),
+            Mode::Clean,
+            CleanupContext::default(),
+            50,
+        );
+        assert!(!r.used_llm);
+        assert_eq!(r.text, "the raw words");
+    }
+
+    /// Keeping post-deadline text is for `Clean` only. A free-form generation
+    /// cut off by its deadline hands back a half-decoded sentence, which must
+    /// reach the caller as "no usable output", never as a summary or a tip.
+    #[test]
+    fn a_free_form_generation_cut_short_by_its_deadline_is_answered_empty() {
+        struct TruncatedWhenCancelled;
+        impl CleanupProvider for TruncatedWhenCancelled {
+            fn clean(&self, raw: &str, _m: Mode, _c: &CleanupContext, _x: &AtomicBool) -> anyhow::Result<String> {
+                Ok(raw.to_string())
+            }
+            fn generate_raw(&self, _s: &str, _u: &str, _n: i32, cancel: &AtomicBool) -> anyhow::Result<String> {
+                while !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok("## Summary\n- The team agreed to".to_string())
+            }
+        }
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (status_tx, _status_rx) = mpsc::channel();
+        let handle = spawn_with_loader(
+            Box::new(|| Ok(Box::new(TruncatedWhenCancelled) as Box<dyn CleanupProvider>)),
+            Duration::from_secs(3600),
+            cmd_rx,
+            status_tx,
+        );
+        let (reply, rx) = mpsc::channel();
+        cmd_tx
+            .send(CleanupCommand::Generate {
+                req: GenRequest {
+                    system: "sys".into(),
+                    user: "transcript".into(),
+                    max_new_tokens: 90,
+                    timeout_ms: 50,
+                    priority: Priority::Background,
+                    cancel: None,
+                },
+                reply,
+            })
+            .unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap(), "");
+        drop(cmd_tx);
+        handle.join().unwrap();
     }
 
     #[test]

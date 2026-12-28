@@ -27,13 +27,14 @@ pub enum ModelCommand {
         samples: Vec<f32>,
         reply: mpsc::Sender<Result<Transcript, String>>,
     },
-    /// Best-effort: load the model now if it isn't loaded, so the (multi-
-    /// second) load overlaps the user speaking instead of landing on the
-    /// critical path at release. No reply — fire and forget from the
-    /// coordinator, mirroring `CleanupCommand::Warmup`. Idempotent: a
-    /// second Warmup while loaded is a no-op. Resets the idle timer, so a
-    /// press counts as activity, and a preload that is never used still
-    /// unloads after `idle_unload_secs`.
+    /// Load the model now if it isn't already, without transcribing anything.
+    /// Sent when a recording *starts* so the (minutes-long, on a loaded
+    /// machine) cold load overlaps with the user speaking instead of landing
+    /// on the first rolling chunk or the release tail. Emits the same
+    /// `Loading`/`Loaded`/`LoadFailed` events as a lazy load (the rolling
+    /// watchdog keys off them), refreshes the idle clock, and replies nothing.
+    /// A no-op when the model is already resident. Because the manager is a
+    /// serial queue, a later `TranscribeChunk` simply waits behind the load.
     Warmup,
 }
 
@@ -46,11 +47,35 @@ pub enum ModelStatusEvent {
     Unloaded,
 }
 
-/// Loads the transcriber into `model` if it isn't already present. Shared by
-/// the transcribe commands and `Warmup` so both go through identical
-/// load/status-event bookkeeping. Returns whether a model is now available.
+/// Loads a transcriber from a model directory, returning it with the wall
+/// time the load took. Injectable so the lifecycle can be tested without a
+/// real ONNX model.
+type Loader = Box<dyn FnMut(&Path) -> anyhow::Result<(Box<dyn Transcriber>, Duration)> + Send>;
+
+fn parakeet_loader() -> Loader {
+    Box::new(|dir| {
+        let m = ParakeetTranscriber::load(dir)?;
+        let t = m.load_time;
+        Ok((Box::new(m) as Box<dyn Transcriber>, t))
+    })
+}
+
+/// Spawns the model-lifecycle thread. Runs until `cmd_rx` disconnects.
+pub fn spawn(
+    model_dir: PathBuf,
+    idle_timeout: Duration,
+    cmd_rx: mpsc::Receiver<ModelCommand>,
+    status_tx: mpsc::Sender<ModelStatusEvent>,
+) -> std::thread::JoinHandle<()> {
+    spawn_with(model_dir, idle_timeout, cmd_rx, status_tx, parakeet_loader())
+}
+
+/// Load into `model` if empty, emitting the lifecycle events. Shared by the
+/// lazy load on a transcription command and by `Warmup`, so both take the
+/// identical path.
 fn ensure_loaded(
-    model: &mut Option<ParakeetTranscriber>,
+    model: &mut Option<Box<dyn Transcriber>>,
+    loader: &mut Loader,
     model_dir: &Path,
     status_tx: &mpsc::Sender<ModelStatusEvent>,
 ) -> Result<(), String> {
@@ -58,9 +83,9 @@ fn ensure_loaded(
         return Ok(());
     }
     let _ = status_tx.send(ModelStatusEvent::Loading);
-    match ParakeetTranscriber::load(model_dir) {
-        Ok(m) => {
-            let _ = status_tx.send(ModelStatusEvent::Loaded { load_time: m.load_time });
+    match loader(model_dir) {
+        Ok((m, load_time)) => {
+            let _ = status_tx.send(ModelStatusEvent::Loaded { load_time });
             *model = Some(m);
             Ok(())
         }
@@ -71,28 +96,21 @@ fn ensure_loaded(
     }
 }
 
-/// Spawns the model-lifecycle thread. Runs until `cmd_rx` disconnects.
-pub fn spawn(
+fn spawn_with(
     model_dir: PathBuf,
     idle_timeout: Duration,
     cmd_rx: mpsc::Receiver<ModelCommand>,
     status_tx: mpsc::Sender<ModelStatusEvent>,
+    mut loader: Loader,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("vzt-flow-model-manager".into())
         .spawn(move || {
-            let mut model: Option<ParakeetTranscriber> = None;
+            let mut model: Option<Box<dyn Transcriber>> = None;
             let mut last_used = Instant::now();
 
             loop {
                 match cmd_rx.recv_timeout(idle_timeout) {
-                    Ok(ModelCommand::Warmup) => {
-                        last_used = Instant::now();
-                        if model.is_some() {
-                            continue;
-                        }
-                        let _ = ensure_loaded(&mut model, &model_dir, &status_tx);
-                    }
                     Ok(cmd) => {
                         // Unify the two transcription commands: a full
                         // `Transcribe` (chunked internally) vs. a single
@@ -102,22 +120,36 @@ pub fn spawn(
                             ModelCommand::Transcribe { samples, audio_duration, reply } => {
                                 (samples, audio_duration, reply, false)
                             }
+                            ModelCommand::Warmup => {
+                                last_used = Instant::now();
+                                // Same load path, events and error handling as
+                                // the lazy load; nobody is waiting on a reply,
+                                // so a failure is only logged (the next real
+                                // transcription retries and surfaces it).
+                                if let Err(e) =
+                                    ensure_loaded(&mut model, &mut loader, &model_dir, &status_tx)
+                                {
+                                    eprintln!("[vzt-flow] model warm-up failed: {e}");
+                                }
+                                // A load can take minutes; don't let it count
+                                // against the idle clock.
+                                last_used = Instant::now();
+                                continue;
+                            }
                             ModelCommand::TranscribeChunk { samples, reply } => {
                                 let d = Duration::from_secs_f64(
                                     samples.len() as f64 / TARGET_SAMPLE_RATE as f64,
                                 );
                                 (samples, d, reply, true)
                             }
-                            // Already handled by the `Ok(ModelCommand::Warmup)` arm above.
-                            ModelCommand::Warmup => unreachable!("Warmup is matched before this arm"),
                         };
 
                         last_used = Instant::now();
-                        if let Err(e) = ensure_loaded(&mut model, &model_dir, &status_tx) {
+                        if let Err(e) = ensure_loaded(&mut model, &mut loader, &model_dir, &status_tx) {
                             let _ = reply.send(Err(e));
                             continue;
                         }
-                        let transcriber = model.as_mut().expect("model just loaded or already present");
+                        let transcriber = model.as_mut().expect("model just loaded or already present").as_mut();
                         let started = Instant::now();
                         // A panic inside the ONNX inference path (bad tensor
                         // shape, allocator abort, etc.) must not take down this
@@ -181,25 +213,78 @@ pub fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
-    /// A path that can never resolve to a real model, so `ParakeetTranscriber::load`
-    /// bails immediately (`engine.rs:91-95`) and no real model is required for these
-    /// tests — they only exercise `Warmup`'s bookkeeping, never real inference.
-    fn missing_model_dir() -> PathBuf {
-        PathBuf::from("/nonexistent/vzt-flow-model-manager-test-dir")
+    struct Stub;
+    impl Transcriber for Stub {
+        fn transcribe(&mut self, _s: &[f32]) -> anyhow::Result<Transcript> {
+            Ok(Transcript { text: "ok".into(), segments: None })
+        }
     }
 
-    fn spawn_with(idle_timeout: Duration) -> (mpsc::Sender<ModelCommand>, mpsc::Receiver<ModelStatusEvent>) {
-        let (cmd_tx, cmd_rx) = mpsc::channel();
-        let (status_tx, status_rx) = mpsc::channel();
-        spawn(missing_model_dir(), idle_timeout, cmd_rx, status_tx);
-        (cmd_tx, status_rx)
+    fn harness() -> (
+        mpsc::Sender<ModelCommand>,
+        mpsc::Receiver<ModelStatusEvent>,
+        Arc<AtomicUsize>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let loads = Arc::new(AtomicUsize::new(0));
+        let l = loads.clone();
+        let loader: Loader = Box::new(move |_| {
+            l.fetch_add(1, Ordering::SeqCst);
+            Ok((Box::new(Stub) as Box<dyn Transcriber>, Duration::from_millis(1)))
+        });
+        let (tx, rx) = mpsc::channel();
+        let (stx, srx) = mpsc::channel();
+        let h = spawn_with(PathBuf::from("/nonexistent"), Duration::from_secs(60), rx, stx, loader);
+        (tx, srx, loads, h)
     }
 
-    /// Every `ensure_loaded` attempt against a missing model dir emits
-    /// `Loading` before `LoadFailed`. Drains the `Loading` and returns the
-    /// event after it, so tests can assert on `LoadFailed` without hardcoding
-    /// that ordering inline.
+    fn chunk(tx: &mpsc::Sender<ModelCommand>) {
+        let (rtx, rrx) = mpsc::channel();
+        tx.send(ModelCommand::TranscribeChunk { samples: vec![0.0; 1600], reply: rtx }).unwrap();
+        assert_eq!(rrx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().text, "ok");
+    }
+
+    #[test]
+    fn warmup_loads_once_and_a_later_chunk_does_not_reload() {
+        let (tx, srx, loads, h) = harness();
+        tx.send(ModelCommand::Warmup).unwrap();
+        assert!(matches!(srx.recv_timeout(Duration::from_secs(5)), Ok(ModelStatusEvent::Loading)));
+        assert!(matches!(srx.recv_timeout(Duration::from_secs(5)), Ok(ModelStatusEvent::Loaded { .. })));
+        chunk(&tx);
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        drop(tx);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn warmup_on_a_loaded_model_does_not_reload() {
+        let (tx, _srx, loads, h) = harness();
+        chunk(&tx); // lazy load
+        tx.send(ModelCommand::Warmup).unwrap();
+        tx.send(ModelCommand::Warmup).unwrap();
+        chunk(&tx);
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        drop(tx);
+        h.join().unwrap();
+    }
+
+    /// A manager whose loader always fails, for the tests that only exercise
+    /// `Warmup`'s bookkeeping and never real inference.
+    fn failing_harness(idle_timeout: Duration) -> (mpsc::Sender<ModelCommand>, mpsc::Receiver<ModelStatusEvent>) {
+        let loader: Loader = Box::new(|_| Err(anyhow::anyhow!("model not found")));
+        let (tx, rx) = mpsc::channel();
+        let (stx, srx) = mpsc::channel();
+        spawn_with(PathBuf::from("/nonexistent"), idle_timeout, rx, stx, loader);
+        (tx, srx)
+    }
+
+    /// Every failed `ensure_loaded` attempt emits `Loading` before
+    /// `LoadFailed`. Drains the `Loading` and returns the event after it, so
+    /// tests can assert on `LoadFailed` without hardcoding that ordering
+    /// inline.
     fn recv_past_loading(status_rx: &mpsc::Receiver<ModelStatusEvent>) -> ModelStatusEvent {
         match status_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(ModelStatusEvent::Loading) => {
@@ -212,7 +297,7 @@ mod tests {
 
     #[test]
     fn warmup_on_a_missing_model_emits_load_failed_and_does_not_panic() {
-        let (cmd_tx, status_rx) = spawn_with(Duration::from_secs(300));
+        let (cmd_tx, status_rx) = failing_harness(Duration::from_secs(300));
 
         cmd_tx.send(ModelCommand::Warmup).unwrap();
         match recv_past_loading(&status_rx) {
@@ -231,7 +316,7 @@ mod tests {
 
     #[test]
     fn warmup_is_not_answered_and_never_blocks_the_sender() {
-        let (cmd_tx, _status_rx) = spawn_with(Duration::from_secs(300));
+        let (cmd_tx, _status_rx) = failing_harness(Duration::from_secs(300));
 
         // `Warmup` carries no reply channel, so there is nothing to wait on;
         // the send itself must return immediately.
@@ -242,7 +327,7 @@ mod tests {
     #[test]
     fn warmup_resets_the_idle_timer() {
         let idle_timeout = Duration::from_millis(300);
-        let (cmd_tx, status_rx) = spawn_with(idle_timeout);
+        let (cmd_tx, status_rx) = failing_harness(idle_timeout);
 
         // Two Warmups 200ms apart against a missing model: each resets
         // `last_used`, so the idle-unload branch should never fire before
@@ -275,12 +360,12 @@ mod tests {
         // `last_used = Instant::now()`, so the unload branch's existing
         // guard (`model.is_some() && last_used.elapsed() >= idle_timeout`)
         // is what eventually reclaims it — no separate "warmed but idle"
-        // path is needed. Exercised here against the missing-model path
-        // (so no real model is required): after a short idle_timeout with
-        // no further activity, the loop must still observe timeouts and
-        // stay alive rather than getting stuck waiting on `recv_timeout`.
+        // path is needed. Exercised here against a failing load (so no real
+        // model is required): after a short idle_timeout with no further
+        // activity, the loop must still observe timeouts and stay alive
+        // rather than getting stuck waiting on `recv_timeout`.
         let idle_timeout = Duration::from_millis(100);
-        let (cmd_tx, status_rx) = spawn_with(idle_timeout);
+        let (cmd_tx, status_rx) = failing_harness(idle_timeout);
 
         cmd_tx.send(ModelCommand::Warmup).unwrap();
         // Drain the Loading + LoadFailed from the Warmup itself.
