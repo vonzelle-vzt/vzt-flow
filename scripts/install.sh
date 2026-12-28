@@ -151,12 +151,14 @@ download_with_token() {
   # Repo is public — GITHUB_TOKEN is optional. Set it to lift GitHub's
   # 60/hr-per-IP unauthenticated API rate limit, or to fetch from a
   # private fork.
+  # bash 3.2 (macOS) treats "${arr[@]}" of an empty array as unbound under
+  # `set -u`, hence the ${arr[@]+...} form at each use.
   local auth_header=()
   [ -n "$token" ] && auth_header=(-H "Authorization: Bearer ${token}")
 
   local api="https://api.github.com/repos/${REPO}/releases/latest"
   local assets_json
-  assets_json="$(curl -fsSL "${auth_header[@]}" -H "Accept: application/vnd.github+json" "$api")" \
+  assets_json="$(curl -fsSL ${auth_header[@]+"${auth_header[@]}"} -H "Accept: application/vnd.github+json" "$api")" \
     || die "failed to query GitHub releases API for ${REPO} (rate-limited? set GITHUB_TOKEN) or install gh: https://cli.github.com"
 
   # Portable enough without jq: pull "browser_download_url" / "id" / "name"
@@ -168,7 +170,7 @@ download_with_token() {
   while IFS=$'\t' read -r name url; do
     if [[ "$name" =~ ^${regex}$ ]]; then
       log "downloading $name"
-      curl -fsSL "${auth_header[@]}" \
+      curl -fsSL ${auth_header[@]+"${auth_header[@]}"} \
         -H "Accept: application/octet-stream" \
         -o "$WORKDIR/$name" "$url"
       return 0
@@ -507,7 +509,7 @@ OLD_CDHASH=""
 OLD_DEVID=0
 if [ -d "$DEST_APP" ]; then
   if [ "$INSTALL_YES" != "1" ]; then
-    read -r -p "‘$DEST_APP’ already exists — overwrite? [y/N] " reply
+    read -r -p "‘${DEST_APP}’ already exists — overwrite? [y/N] " reply
     case "$reply" in
       [yY]|[yY][eE][sS]) ;;
       *) die "install aborted — existing app left in place" ;;
