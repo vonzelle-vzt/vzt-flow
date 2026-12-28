@@ -224,7 +224,10 @@ mod llama_impl {
                 );
             }
             let started = Instant::now();
-            let backend = LlamaBackend::init().context("failed to init llama.cpp backend")?;
+            let mut backend = LlamaBackend::init().context("failed to init llama.cpp backend")?;
+            // 0.1.161 writes ~210 KB of debug lines to stderr per generation.
+            // Failures still reach us as `Err`s from the calls themselves.
+            backend.void_logs();
             // Offload every layer to Metal; llama.cpp caps this at the
             // model's actual layer count, so a large number just means
             // "as much as fits".
@@ -351,14 +354,7 @@ mod llama_impl {
                 // piece; fail the generation (raw fallback) rather than
                 // silently decode on past it.
                 anyhow::ensure!(!bytes.is_empty(), "failed to decode token {token}: unknown token type");
-                // Sized and decoded exactly as llama-cpp-2 0.1.151 did inside
-                // `token_to_piece`, so moving off it changes no output. Known
-                // limitation carried over with it: `bytes.len()` is too small
-                // for a character split across tokens (e.g. an emoji), which
-                // is then dropped — `max_utf8_buffer_length` would keep it.
-                let mut piece = String::with_capacity(bytes.len());
-                let _ = decoder.decode_to_string(&bytes, &mut piece, false);
-                output.push_str(&piece);
+                push_piece(&mut decoder, &bytes, &mut output);
 
                 batch.clear();
                 batch.add(token, n_cur, &[0], true)?;
@@ -568,6 +564,17 @@ pub fn is_glossary_echo(out: &str, terms: &[String]) -> bool {
         .filter(|t| contains_term(&lower, &t.to_lowercase()))
         .count();
     matched >= MIN_ECHOED_TERMS && matched * 10 >= terms.len() * ECHO_TERM_RATIO_TENTHS
+}
+
+/// Appends one token's bytes to `out`. A character can span several tokens (an
+/// emoji usually does): `decoder` holds the incomplete bytes until the rest
+/// arrive. The reservation must allow for those held bytes, because
+/// `decode_to_string` writes only into spare capacity and silently drops a
+/// character that does not fit.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn push_piece(decoder: &mut encoding_rs::Decoder, bytes: &[u8], out: &mut String) {
+    out.reserve(decoder.max_utf8_buffer_length(bytes.len()).unwrap_or(bytes.len() * 3 + 16));
+    let _ = decoder.decode_to_string(bytes, out, false);
 }
 
 /// Inputs at or below this many words are never length-guarded: a short
@@ -891,6 +898,27 @@ fn longest_shared_run(a: &[String], b: &[String]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_character_split_across_tokens_is_kept() {
+        // Every way of cutting the text into two or into single bytes, since
+        // the model's vocabulary decides where a character splits.
+        let text = "launch 🎉 and café";
+        let bytes = text.as_bytes();
+        for cut in 0..=bytes.len() {
+            let mut decoder = encoding_rs::UTF_8.new_decoder();
+            let mut out = String::new();
+            push_piece(&mut decoder, &bytes[..cut], &mut out);
+            push_piece(&mut decoder, &bytes[cut..], &mut out);
+            assert_eq!(out, text, "cut at byte {cut}");
+        }
+        let mut decoder = encoding_rs::UTF_8.new_decoder();
+        let mut out = String::new();
+        for b in bytes {
+            push_piece(&mut decoder, std::slice::from_ref(b), &mut out);
+        }
+        assert_eq!(out, text);
+    }
 
     #[test]
     fn raw_mode_is_a_pure_passthrough() {
