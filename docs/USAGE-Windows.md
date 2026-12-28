@@ -259,6 +259,12 @@ CLI + MCP server by running the Option A one-liner too, or from a release's
 git clone https://github.com/vonzelle-vzt/vzt-flow.git
 cd vzt-flow
 
+# Rust 1.101+ only: ort-sys 2.0.0-rc.12 looks for these directories and
+# fails with "The system cannot find the path specified" if they are missing.
+# Harmless on older Rust. Add the same two under
+# target\x86_64-pc-windows-msvc\release\build\ before `cargo tauri build`.
+New-Item -ItemType Directory -Force target\release\build\examples, target\release\build\deps | Out-Null
+
 cargo build --release -p flow-cli
 .\target\release\flow.exe doctor
 .\target\release\flow.exe models download parakeet-v3

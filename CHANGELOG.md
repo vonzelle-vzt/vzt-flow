@@ -6,7 +6,41 @@ versioning](https://semver.org/). Numbers quoted below were measured on this
 repo's dev hardware (M5 MacBook Air) unless noted — see `README.md` /
 `docs/PRD.md` for the full methodology.
 
-## [Unreleased]
+## [0.4.0] — 2026-12-28
+
+**Meetings get a notepad, a PDF and optional interview coaching; `flow
+transcribe` can time every word; and dictation history finally records how fast
+each dictation was.** Details for each are below. Nothing here changes how
+hold-to-talk dictation behaves.
+
+**Word-level timestamps.** `flow transcribe --json <file>` returns a `words`
+array with a start and end time for each word, and the MCP `transcribe_file`
+tool exposes the same. Long files still go through the chunked path, and word
+times run continuously across chunk boundaries: on an 80.85s clip (three
+chunks, 222 words) the last word starts at 80.31s with no backward step or
+reset. Two quirks to know about if you build captions on it: the word list can
+join a short word to a following number (`at9` where the text reads `at 9`),
+and the first word of a clip can have zero duration.
+
+**Dictation history records real speed.** Every history row used to be written
+with `rtf: 0.0`, so there was no way to tell from history how fast dictation
+was running. `rtf` is now the speech model's time divided by the audio's
+length (summed over every chunk and the release tail, not counting model
+load), and a new `latency_ms` field records the time from releasing the key to
+the text being handed off for pasting. Older rows keep their 0 and simply lack
+the new field. `flow transcribe --json` also includes `rtf`. The figure reads
+low when a chunk is abandoned or fails, because those return no time.
+
+**Windows builds work again on Rust 1.101.** Rust 1.101 (2026-12-22) moved
+where build scripts write their output, and the ONNX runtime dependency
+(`ort-sys` 2.0.0-rc.12) assumed the old location, so every Windows build
+failed with "The system cannot find the path specified". CI and the release
+workflow now create the directories it expects. If you build from source on
+Windows with Rust 1.101 or newer, see the note in
+[docs/USAGE-Windows.md](docs/USAGE-Windows.md#option-c-build-from-source).
+
+Dependency updates: `zod` 4, `dirs` 6, `indicatif` 0.18, `@types/node` 26,
+`@tauri-apps/cli` 2.12, `actions/checkout` 7.
 
 Long summary merge prompts now prefill in bounded native batches. This prevents
 an assertion that could terminate the app once a merge exceeded the model's
@@ -56,20 +90,13 @@ share one resident LLM; dictation cleanup can preempt a summary and coaching
 requests are latest-only. Nine configuration keys control the notepad, PDF
 output, interview defaults and timing, context size, and summary windows and
 deadlines. See [Meeting mode](docs/MEETINGS.md) for defaults and output details.
-**The speech model now starts loading the moment you press the hotkey**,
-instead of waiting until you release it. On v0.3.5 (this repo's M5, before
-this change) Parakeet load measured **4.79s** (median of 3 in-process runs,
-range 4.11–6.48s), and that cost showed up end-to-end over the daemon socket
-on a 4.2s clip as **4.22s cold vs. 0.28s warm** — a ~3.9s penalty landing
-entirely after you finished speaking, because the load only began once
-`start_recording` returned. It now fires a fire-and-forget, idempotent
-`ModelCommand::Warmup` at the *end* of `start_recording`, the same way the
-cleanup LLM has pre-warmed since it shipped, so the load overlaps your
-speech instead of following it. A hold shorter than the load still pays
-whatever's left uncovered when you release the key — this doesn't eliminate
-the cost, it moves as much of it as possible off the critical path.
+**Two more ways to keep the speech-model load out of your first dictation.**
+Loading the model the moment you press the hotkey shipped in 0.3.6. Before
+that, on this repo's M5, a cold load measured **4.79s** (median of 3, range
+4.11–6.48s) and landed entirely after you finished speaking. A hold shorter
+than the load still pays whatever is left when you release the key.
 
-Two more pieces ship alongside it. An opt-in `preload_models_at_launch`
+An opt-in `preload_models_at_launch`
 config (default `false`, applies at launch only, requires an app restart)
 loads the speech model when the app starts rather than on first use, moving
 that load off the first dictation path when preload finishes in time — it costs
