@@ -388,7 +388,7 @@ mod llama_impl {
             let user = format!("{text} /no_think");
             let (out, cancelled) =
                 self.generate(&[("system", system), ("user", user)], text.chars().count(), None, cancel)?;
-            Ok(accept_generation(text, out, &ctx.dictionary_terms, cancelled))
+            Ok(accept_generation(text, out, mode, &ctx.dictionary_terms, cancelled))
         }
     }
 
@@ -586,6 +586,410 @@ pub fn output_length_out_of_bounds(input: &str, output: &str) -> bool {
     !(LENGTH_GUARD_MIN_RATIO..=LENGTH_GUARD_MAX_RATIO).contains(&ratio)
 }
 
+/// One word of a transcript, normalized for [`dropped_content_words`].
+struct SpokenWord {
+    text: String,
+    /// First word of the text, or preceded by punctuation — where a discourse
+    /// marker ("Well, …", "…, right?") sits, as opposed to "works well".
+    after_pause: bool,
+}
+
+/// Inputs longer than this are not checked by the dropped-content guard;
+/// [`output_length_out_of_bounds`] takes over there. Calibrated on this
+/// machine's history: past this length most of what the model leaves out is a
+/// restart or a restated sentence, not a loss (6 of 8 rejections, 8.8% of the
+/// long cleanups), while up to it the guard caught 12 real losses in 78.
+pub const DROP_GUARD_MAX_WORDS: usize = LENGTH_GUARD_MIN_WORDS;
+
+/// Hesitation sounds: never content, dropped from both sides up front.
+const HESITATIONS: &[&str] = &["um", "umm", "uh", "uhh", "uhm", "erm", "er", "ah", "eh", "hm", "hmm", "mm", "mhm"];
+
+/// Fillers the clean prompt asks the model to remove, plus the additive
+/// adverbs it drops from the front of a sentence ("Also, …", "and then …"),
+/// wherever they occur.
+const FILLERS: &[&str] =
+    &["so", "basically", "actually", "literally", "honestly", "anyway", "oh", "also", "then", "just"];
+
+/// Fillers only when used as discourse markers; otherwise real words ("turn
+/// right", "works well", "is that okay"). See [`is_excusable_alone`].
+const DISCOURSE_MARKERS: &[&str] = &["well", "right", "okay", "alright", "yes", "now"];
+
+/// Short grammatical words a grammar fix legitimately adds, drops or swaps.
+/// Deliberately absent: negations ([`NEGATIONS`]) and the connectives that
+/// carry a condition or an order ("if", "unless", "before", "after", "until",
+/// "without", "except") — losing one of those changes what was said.
+const FUNCTION_WORDS: &[&str] = &[
+    "a", "an", "the", "and", "or", "but", "of", "to", "in", "on", "at", "for", "from", "by", "with", "as", "than",
+    "into", "onto", "up", "out", "off", "over", "about", "is", "am", "are", "was", "were", "be", "been", "being",
+    "do", "does", "did", "done", "doing", "have", "has", "had", "having", "will", "would", "shall", "should", "can",
+    "could", "may", "might", "i", "me", "my", "mine", "you", "your", "yours", "he", "him", "his", "she", "her",
+    "hers", "it", "its", "we", "us", "our", "ours", "they", "them", "their", "theirs", "this", "that", "these",
+    "those", "there", "here", "who", "whom", "which", "what", "because",
+    "lets",
+];
+
+/// Function words by category, but losing one inverts the sentence. Contracted
+/// forms arrive here as "not" ([`push_word`] expands "don't" to "do not").
+const NEGATIONS: &[&str] = &["not", "no", "never", "none", "nothing", "nobody", "nowhere", "neither", "nor"];
+
+const NUMBER_WORDS: &[&str] = &[
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+    "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty",
+    "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand", "million", "billion", "first", "second",
+    "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "half", "quarter",
+];
+
+/// Endings that make two words with the same beginning the same word inflected.
+const INFLECTIONS: &[&str] =
+    &["", "s", "es", "ies", "y", "ed", "d", "ied", "ing", "er", "r", "est", "ly", "ally", "n", "en", "t"];
+
+fn is_number(w: &str) -> bool {
+    w.starts_with(|c: char| c.is_ascii_digit()) || NUMBER_WORDS.contains(&w)
+}
+
+/// Appends `w` (lowercase, apostrophes intact) to `words`, expanding
+/// contractions so "don't" and "do not" are the same two words.
+fn push_word(words: &mut Vec<SpokenWord>, w: &str, after_pause: bool) {
+    let w = w.trim_matches('\'');
+    let expanded: Vec<&str> = match w {
+        "" => return,
+        "can't" | "cant" | "cannot" => vec!["can", "not"],
+        "won't" | "wont" => vec!["will", "not"],
+        "ain't" | "aint" => vec!["is", "not"],
+        "let's" => vec!["lets"],
+        "gonna" => vec!["going", "to"],
+        "wanna" => vec!["want", "to"],
+        "gotta" => vec!["got", "to"],
+        "gimme" => vec!["give", "me"],
+        "lemme" => vec!["let", "me"],
+        "kinda" => vec!["kind", "of"],
+        "sorta" => vec!["sort", "of"],
+        "cuz" | "cause" => vec!["because"],
+        "yeah" | "yep" | "yup" => vec!["yes"],
+        "ok" => vec!["okay"],
+        "dont" | "doesnt" | "didnt" | "isnt" | "arent" | "wasnt" | "werent" | "havent" | "hasnt" | "hadnt"
+        | "couldnt" | "shouldnt" | "wouldnt" => vec![&w[..w.len() - 2], "not"],
+        _ => match w.split_once('\'') {
+            Some((base, "t")) if base.ends_with('n') => vec![&base[..base.len() - 1], "not"],
+            Some((base, "m")) => vec![base, "am"],
+            Some((base, "re")) => vec![base, "are"],
+            Some((base, "ll")) => vec![base, "will"],
+            Some((base, "ve")) => vec![base, "have"],
+            Some((base, "d")) => vec![base, "would"],
+            Some((base, "s")) => vec![base],
+            _ => vec![w],
+        },
+    };
+    for (i, text) in expanded.into_iter().enumerate() {
+        let text: String = text.chars().filter(|&c| c != '\'').collect();
+        if !text.is_empty() && !HESITATIONS.contains(&text.as_str()) {
+            words.push(SpokenWord { text, after_pause: after_pause && i == 0 });
+        }
+    }
+}
+
+/// Lowercase words of `text` with punctuation removed, contractions expanded,
+/// hyphenated words split, `%`/`$`/`&`/`#` spelled out, hesitations gone and
+/// back-to-back repeats ("the the", "I think I think") collapsed to one.
+fn spoken_words(text: &str) -> Vec<SpokenWord> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut after_pause = true;
+    // "$50" is spoken "fifty dollars": the symbol's word follows the amount.
+    let mut owed_dollars = false;
+    for c in text.to_lowercase().chars().chain([' ']) {
+        let c = if c == '’' { '\'' } else { c };
+        if c.is_alphanumeric() || c == '\'' {
+            cur.push(c);
+            continue;
+        }
+        if !cur.is_empty() {
+            push_word(&mut words, &std::mem::take(&mut cur), after_pause);
+            after_pause = false;
+        }
+        match c {
+            '%' => push_word(&mut words, "percent", false),
+            '$' => owed_dollars = true,
+            '&' => push_word(&mut words, "and", false),
+            '#' => push_word(&mut words, "number", false),
+            c if !c.is_whitespace() => after_pause = true,
+            _ if std::mem::take(&mut owed_dollars) => push_word(&mut words, "dollars", false),
+            _ => {}
+        }
+    }
+    for n in 1..=MAX_REPEATED_PHRASE_WORDS {
+        let mut i = 0;
+        while i + 2 * n <= words.len() {
+            let same = (i..i + n).all(|k| words[k].text == words[k + n].text);
+            // "five five five" is a phone number, not a stutter.
+            if same && !(i..i + n).all(|k| is_number(&words[k].text)) {
+                words.drain(i + n..i + 2 * n);
+            } else {
+                i += 1;
+            }
+        }
+    }
+    words
+}
+
+/// Longest phrase treated as a back-to-back repeat by [`spoken_words`].
+const MAX_REPEATED_PHRASE_WORDS: usize = 5;
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diag = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let next = (diag + usize::from(ca != *cb)).min(row[j] + 1).min(row[j + 1] + 1);
+            diag = std::mem::replace(&mut row[j + 1], next);
+        }
+    }
+    row[b.len()]
+}
+
+/// Whether `b` is `a` respelled: a small edit distance for the length, and the
+/// same first letter ("possible"/"impossible", "monday"/"sunday" are not).
+fn is_respelling(a: &str, b: &str) -> bool {
+    let len = a.chars().count().max(b.chars().count());
+    len >= 5 && a.chars().next() == b.chars().next() && edit_distance(a, b) <= (len - 1) / 4
+}
+
+/// Whether `a` and `b` are the same word inflected ("move"/"moving",
+/// "stop"/"stopped", "try"/"tries").
+fn is_inflection(a: &str, b: &str) -> bool {
+    let shared: usize = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).map(|(x, _)| x.len_utf8()).sum();
+    if shared < 2 {
+        return false;
+    }
+    let ending = |w: &str, other: &str| {
+        let rest = &w[shared..];
+        // "stop|ped", "big|ger": the ending after a doubled consonant.
+        let undoubled = rest.strip_prefix(|c| w[..shared].ends_with(c)).unwrap_or(rest);
+        INFLECTIONS.contains(&rest)
+            || INFLECTIONS.contains(&undoubled)
+            // "mak|e" vs "mak|ing" — but not "car" vs "car|e".
+            || (rest == "e" && other.len() > shared)
+    };
+    ending(a, b) && ending(b, a)
+}
+
+/// Whether dropping `words[i]` is fine whatever the output holds: a filler or
+/// a grammatical word in a position where it carries no content of its own.
+fn is_excusable_alone(words: &[SpokenWord], i: usize) -> bool {
+    let before = |n: usize| i.checked_sub(n).map(|k| words[k].text.as_str()).unwrap_or("");
+    let w = words[i].text.as_str();
+    let is_filler = |w: &str| FILLERS.contains(&w) || DISCOURSE_MARKERS.contains(&w) || w == "like";
+    if NEGATIONS.contains(&w) {
+        return false;
+    }
+    match w {
+        // "you know" / "I mean", but not "do you know" / "what I mean".
+        "know" => before(1) == "you" && !["do", "did", "if", "let", "as", "that", "will"].contains(&before(2)),
+        "mean" => before(1) == "i" && before(2) != "what",
+        "kind" | "sort" => words.get(i + 1).is_some_and(|n| n.text == "of"),
+        // The verb ("I like it") and the comparison ("looks like it") are content.
+        "like" => {
+            !["i", "you", "we", "they", "would", "not", "look", "looks", "sound", "sounds", "feel", "feels"]
+                .contains(&before(1))
+        }
+        "well" if before(1) == "as" => true,
+        _ if DISCOURSE_MARKERS.contains(&w) => {
+            words[i].after_pause || ["and", "but", "or"].contains(&before(1)) || is_filler(before(1))
+        }
+        _ => FILLERS.contains(&w) || FUNCTION_WORDS.contains(&w),
+    }
+}
+
+/// Whether the dropped `words[i]` is one copy of something the speaker said
+/// twice while starting over, with the other copy `kept` in the output:
+///
+/// - a cut-off word: "temp temporary";
+/// - the same word again, with everything in between abandoned too: "paint
+///   it paint the fence";
+/// - a phrase already said moments before: "she asked him to sweep and she
+///   asked him to mop".
+///
+/// "Everything in between" is what separates the second case from the bug
+/// being guarded against: in "call Dana and call Bob" the words between the
+/// two "call"s survive, so a missing "call" is a loss, not a restart.
+///
+/// Only ever excuses the repeated words: whatever else was abandoned still has
+/// to be accounted for. Never excuses a negation — which of two nearby "not"s
+/// went missing decides what the sentence means.
+fn is_restart(words: &[SpokenWord], kept: &[bool], i: usize) -> bool {
+    let w = words[i].text.as_str();
+    if NEGATIONS.contains(&w) || is_number(w) {
+        return false;
+    }
+    if words.get(i + 1).is_some_and(|next| next.text.len() > w.len() && next.text.starts_with(w)) {
+        return true;
+    }
+    (0..words.len()).filter(|&k| kept[k] && words[k].text == w).any(|k| {
+        let abandoned_between = (k.min(i) + 1..k.max(i)).all(|m| !kept[m]);
+        abandoned_between || (k < i && i - k <= RESTART_PHRASE_WITHIN && repeated_phrase_len(words, kept, k, i) >= 3)
+    })
+}
+
+/// How far back, in words, a repeated phrase may start.
+const RESTART_PHRASE_WITHIN: usize = 10;
+
+/// Length of the dropped run around `i` that repeats, word for word, the kept
+/// run around `k`.
+fn repeated_phrase_len(words: &[SpokenWord], kept: &[bool], k: usize, i: usize) -> usize {
+    let same = |k: usize, i: usize| kept[k] && !kept[i] && words[k].text == words[i].text;
+    let back = (1..=k).take_while(|d| same(k - d, i - d)).count();
+    let ahead = (1..words.len() - i).take_while(|d| same(k + d, i + d)).count();
+    back + 1 + ahead
+}
+
+/// The content words `raw` holds that `out` lost — empty for a faithful
+/// cleanup.
+///
+/// The two texts are aligned word by word, so it is each *occurrence* that has
+/// to be accounted for: dropping one "move" is caught even if the speaker says
+/// "move" again later. A word missing from the output is excused when it is a
+/// filler or grammatical word ([`is_excusable_alone`]), a repeat that was
+/// collapsed ([`spoken_words`]), or has a counterpart among the words the output
+/// put in its place: the same word moved, inflected, respelled, split or joined
+/// ("super base" → "Supabase"), or a number written another way ("three
+/// thirty" → "3:30"). Negations are only ever excused by another negation.
+///
+/// Biased toward detection, for the reason given on [`is_glossary_echo`]: a
+/// false positive costs one cleanup pass (the user gets their own raw words),
+/// a false negative silently costs words they said. That is why an abandoned
+/// false start ("I went to I walked to the store") counts as a drop — telling
+/// it from "call the plumber call the electrician" takes understanding, not
+/// string matching.
+///
+/// Pure and platform-independent, so it is unit-testable and can be run
+/// over history offline (`examples/cleanup_replay.rs --offline`).
+pub fn dropped_content_words(raw: &str, out: &str) -> Vec<String> {
+    let raw = spoken_words(raw);
+    let out = spoken_words(out);
+
+    // Longest common subsequence; `lcs[i][j]` covers raw[i..] and out[j..].
+    let mut lcs = vec![vec![0u32; out.len() + 1]; raw.len() + 1];
+    for i in (0..raw.len()).rev() {
+        for j in (0..out.len()).rev() {
+            lcs[i][j] = if raw[i].text == out[j].text {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+
+    // Walk the alignment into gaps: the raw words missing between two aligned
+    // words, and the output words standing in their place.
+    let mut gaps: Vec<(Vec<usize>, Vec<usize>)> = vec![Default::default()];
+    let mut kept = vec![false; raw.len()];
+    let (mut i, mut j) = (0, 0);
+    while i < raw.len() || j < out.len() {
+        let gap = gaps.last_mut().expect("starts non-empty");
+        if i < raw.len() && j < out.len() && raw[i].text == out[j].text {
+            gaps.push(Default::default());
+            kept[i] = true;
+            (i, j) = (i + 1, j + 1);
+        } else if j == out.len() || (i < raw.len() && lcs[i + 1][j] >= lcs[i][j + 1]) {
+            gap.0.push(i);
+            i += 1;
+        } else {
+            gap.1.push(j);
+            j += 1;
+        }
+    }
+
+    // A word that merely moved: same word, unaligned on both sides. Each
+    // output word answers for one raw word.
+    for g in 0..gaps.len() {
+        let missing = std::mem::take(&mut gaps[g].0);
+        let still_missing = missing
+            .into_iter()
+            .filter(|&i| !is_excusable_alone(&raw, i) && !is_restart(&raw, &kept, i))
+            .filter(|&i| {
+                for (_, added) in gaps.iter_mut() {
+                    if let Some(k) = added.iter().position(|&j| out[j].text == raw[i].text) {
+                        added.remove(k);
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+        gaps[g].0 = still_missing;
+    }
+
+    let mut dropped = Vec::new();
+    for (missing, mut added) in gaps {
+        let mut k = 0;
+        while k < missing.len() {
+            let i = missing[k];
+            let word = raw[i].text.as_str();
+            if let Some(n) = counterpart_len(&raw, &missing[k..], &out, &mut added) {
+                k += n;
+                continue;
+            }
+            // Not consumed: "twenty five" is one "25".
+            let renumbered = is_number(word) && added.iter().any(|&j| is_number(&out[j].text));
+            if !renumbered {
+                dropped.push(word.to_string());
+            }
+            k += 1;
+        }
+    }
+    dropped
+}
+
+/// Looks among `added` (output words of the same gap) for a counterpart of the
+/// raw word `missing[0]`, alone or joined with the missing words right after
+/// it. Returns how many raw words the counterpart accounts for and removes it
+/// from `added`.
+fn counterpart_len(
+    raw: &[SpokenWord],
+    missing: &[usize],
+    out: &[SpokenWord],
+    added: &mut Vec<usize>,
+) -> Option<usize> {
+    let word = raw[missing[0]].text.as_str();
+    if NEGATIONS.contains(&word) {
+        let k = added.iter().position(|&j| NEGATIONS.contains(&out[j].text.as_str()))?;
+        added.remove(k);
+        return Some(1);
+    }
+    let same = |a: &str, b: &str| is_inflection(a, b) || is_respelling(a, b);
+    if let Some(k) = added.iter().position(|&j| same(word, &out[j].text)) {
+        added.remove(k);
+        return Some(1);
+    }
+    let join = |words: &[SpokenWord], ids: &[usize]| ids.iter().map(|&i| words[i].text.as_str()).collect::<String>();
+    for n in 1..=missing.len().min(MAX_JOINED_WORDS) {
+        for m in 1..=added.len().min(MAX_JOINED_WORDS) {
+            for k in 0..=added.len() - m {
+                let (a, b) = (join(raw, &missing[..n]), join(out, &added[k..k + m]));
+                if !is_respelling(&a, &b) {
+                    continue;
+                }
+                // Every raw word must be part of the match, or a joined "go
+                // database" would hide a dropped "go" behind "database".
+                let d = edit_distance(&a, &b);
+                let padded = n > 1
+                    && (edit_distance(&join(raw, &missing[1..n]), &b) <= d
+                        || edit_distance(&join(raw, &missing[..n - 1]), &b) <= d);
+                if !padded {
+                    added.drain(k..k + m);
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Most words joined when looking for a respelling across word boundaries.
+const MAX_JOINED_WORDS: usize = 4;
+
 /// Inputs longer than this are cleaned in sentence-aligned segments.
 pub const SEGMENT_ABOVE_WORDS: usize = 120;
 /// A segment is closed once it reaches this many words...
@@ -651,7 +1055,7 @@ pub fn split_into_segments(text: &str) -> Vec<String> {
 /// Never accept it. (Before segmented cleanup the manager discarded every
 /// post-deadline result anyway; now it keeps complete ones, so `clean()` must
 /// never hand back a truncated one.)
-pub fn accept_generation(raw: &str, out: String, terms: &[String], cancelled: bool) -> String {
+pub fn accept_generation(raw: &str, out: String, mode: Mode, terms: &[String], cancelled: bool) -> String {
     if cancelled {
         eprintln!("[vzt-flow] cleanup: generation was cut short by the deadline; discarding the partial output");
         return String::new();
@@ -673,6 +1077,20 @@ pub fn accept_generation(raw: &str, out: String, terms: &[String], cancelled: bo
             LENGTH_GUARD_MAX_RATIO * 100.0
         );
         return String::new();
+    }
+    // Clean mode only: polish is asked to restructure, so its missing words
+    // are not evidence of anything.
+    if mode == Mode::Clean && raw.split_whitespace().count() <= DROP_GUARD_MAX_WORDS {
+        let dropped = dropped_content_words(raw, &out);
+        if !dropped.is_empty() {
+            // The count only: the words themselves are the user's dictation.
+            eprintln!(
+                "[vzt-flow] cleanup: output lost {} content word(s) the speaker said; \
+                 discarding it and pasting the raw text",
+                dropped.len()
+            );
+            return String::new();
+        }
     }
     out
 }
@@ -1421,7 +1839,7 @@ mod tests {
         let out = "TX3\n\nCreate the design\n\nGive me three more designs";
         assert!(REAL_SUMMARIZED_RAW.split_whitespace().count() > LENGTH_GUARD_MIN_WORDS);
         assert!(output_length_out_of_bounds(REAL_SUMMARIZED_RAW, out));
-        assert_eq!(accept_generation(REAL_SUMMARIZED_RAW, out.to_string(), &[], false), "");
+        assert_eq!(accept_generation(REAL_SUMMARIZED_RAW, out.to_string(), Mode::Clean, &[], false), "");
     }
 
     fn words(n: usize, w: &str) -> String {
@@ -1434,7 +1852,7 @@ mod tests {
         let raw = format!("{} um uh um uh um uh", words(54, "word"));
         let out = format!("{}.", words(54, "word"));
         assert!(!output_length_out_of_bounds(&raw, &out));
-        assert_eq!(accept_generation(&raw, out.clone(), &[], false), out);
+        assert_eq!(accept_generation(&raw, out.clone(), Mode::Clean, &[], false), out);
     }
 
     #[test]
@@ -1456,7 +1874,159 @@ mod tests {
         // The cancel flag stops generation mid-sentence and returns what was
         // decoded so far. That truncated text must not pass as a cleanup.
         let raw = "Please send the report to Dana before Friday.";
-        assert_eq!(accept_generation(raw, "Please send the".to_string(), &[], true), "");
+        assert_eq!(accept_generation(raw, "Please send the".to_string(), Mode::Clean, &[], true), "");
+    }
+
+    // ---- dropped-content guard ----
+
+    /// The reported bug, end to end through the acceptance checks: the model
+    /// removed "uh" and took the verb next to it along.
+    #[test]
+    fn a_cleanup_that_dropped_the_verb_of_a_short_dictation_is_rejected() {
+        let raw = "um so I think we should uh move the the meeting to friday";
+        let out = "I I think we should the the meeting to friday";
+        assert_eq!(dropped_content_words(raw, out), ["move"]);
+        assert_eq!(accept_generation(raw, out.to_string(), Mode::Clean, &[], false), "");
+        // The same sentence cleaned properly is untouched.
+        let good = "I think we should move the meeting to Friday.";
+        assert_eq!(accept_generation(raw, good.to_string(), Mode::Clean, &[], false), good);
+    }
+
+    #[test]
+    fn a_faithful_cleanup_loses_no_content_words() {
+        for (why, raw, out) in [
+            ("filler-only input", "um, so, yes", "Yes"),
+            ("fillers", "um so basically we ship it on monday uh okay", "We ship it on Monday, okay?"),
+            ("filler phrases", "it's you know kind of slow I mean the build", "It's slow, the build."),
+            ("discourse markers", "Well, okay, the build is, like, broken, right?", "The build is broken."),
+            ("additive adverbs", "Also, just water the tomatoes as well", "Water the tomatoes."),
+            ("collapsed word", "send the the report to to dana", "Send the report to Dana."),
+            ("collapsed content word", "send send the report", "Send the report."),
+            ("collapsed phrase", "I think we I think we need tests", "I think we need tests."),
+            ("cut-off word", "a temp temporary fix", "A temporary fix."),
+            ("restarted word", "paint it paint the fence", "Paint the fence."),
+            (
+                "restarted phrase",
+                "she asked him to sweep the porch and she asked him to mop it",
+                "She asked him to sweep the porch and mop it.",
+            ),
+            ("case and punctuation", "ship it on friday please", "Ship it on Friday, please!"),
+            ("time", "meet me at three thirty", "Meet me at 3:30."),
+            ("compound number", "order twenty five chairs", "Order 25 chairs."),
+            ("spelled out number", "order 2 chairs", "Order two chairs."),
+            ("symbols", "take ten percent off fifty dollars", "Take 10% off $50."),
+            ("contracted", "we do not ship on friday", "We don't ship on Friday."),
+            ("expanded", "I can't open it, it won't load", "I cannot open it, it will not load."),
+            ("curly apostrophe", "don't open it", "Don’t open it."),
+            ("spoken contraction", "I'm gonna call dana cuz she wanna help", "I am going to call Dana because she wants to help."),
+            ("inflection", "he move the box and stop, then carry it", "He moved the box and stopped, then carries it."),
+            ("dropped e", "keep make the videos", "Keep making the videos."),
+            ("dictionary respelling", "push it to super base tonight", "Push it to Supabase tonight."),
+            ("single-word respelling", "deploy it to versel", "Deploy it to Vercel."),
+            ("joined", "back up the data base", "Back up the database."),
+            ("split", "send a followup email", "Send a follow-up e-mail."),
+            ("moved", "tomorrow we ship", "We ship tomorrow."),
+            ("moved negation", "I do not think it works", "I think it does not work."),
+        ] {
+            assert_eq!(dropped_content_words(raw, out), [""; 0], "{why}: {raw:?} -> {out:?}");
+        }
+    }
+
+    #[test]
+    fn lost_content_is_named() {
+        for (why, raw, out, lost) in [
+            ("verb", "please email the invoice to dana", "Please the invoice to Dana.", &["email"][..]),
+            ("noun", "please email the invoice to dana", "Please email to Dana.", &["invoice"]),
+            ("adjective", "paint the green fence", "Paint the fence.", &["green"]),
+            ("number", "order three chairs", "Order chairs.", &["three"]),
+            ("condition", "ship it if the tests pass", "Ship it, the tests pass.", &["if"]),
+            ("order", "test it before the launch", "Test it, the launch.", &["before"]),
+            ("whole sentence", "Water the tomatoes. Lock the gate.", "Water the tomatoes.", &["lock", "gate"]),
+            ("substitution", "we meet on tuesday", "We meet on Thursday.", &["tuesday"]),
+            ("one occurrence of two", "call dana and call bob", "Dana and call Bob.", &["call"]),
+            (
+                "far occurrence of two",
+                "move the meeting to friday and tell dana to move the standup",
+                "The meeting to Friday and tell Dana to move the standup.",
+                &["move"],
+            ),
+            ("hidden behind a joined word", "go database shopping", "Database shopping.", &["go"]),
+            ("false start with new content", "I went to I walked to the store", "I walked to the store.", &["went"]),
+            // Fillers and markers in positions where they are the content.
+            ("verb like", "I like the design", "I the design.", &["like"]),
+            ("adverb well", "it works well", "It works.", &["well"]),
+            ("direction right", "turn right at the light", "Turn at the light.", &["right"]),
+            ("know", "do you know the password", "Do you the password?", &["know"]),
+        ] {
+            assert_eq!(dropped_content_words(raw, out), lost, "{why}: {raw:?} -> {out:?}");
+            assert_eq!(accept_generation(raw, out.to_string(), Mode::Clean, &[], false), "", "{why}");
+        }
+    }
+
+    #[test]
+    fn a_lost_negation_is_rejected_even_though_it_is_a_function_word() {
+        for (raw, out) in [
+            ("do not send the invoice", "Send the invoice."),
+            ("don't send the invoice", "Do send the invoice."),
+            ("we can't ship today", "We can ship today."),
+            ("we cannot ship today", "We can ship today."),
+            ("I never said that", "I said that."),
+            ("there is no budget", "There is budget."),
+            // The other "not" survives, but it negates something else.
+            ("do not call dana and do not call bob", "Do not call Dana and call Bob."),
+        ] {
+            assert!(!dropped_content_words(raw, out).is_empty(), "{raw:?} -> {out:?}");
+            assert_eq!(accept_generation(raw, out.to_string(), Mode::Clean, &[], false), "");
+        }
+    }
+
+    /// The bug's shape in general: whichever single content word goes missing
+    /// from an otherwise perfect cleanup, the guard sees it — including when
+    /// the same word appears elsewhere in the sentence.
+    #[test]
+    fn deleting_any_single_content_word_is_detected() {
+        let mut deletions = 0;
+        for raw in [
+            "um so I think we should uh move the the meeting to friday",
+            "please send the latest invoice to dana before the call with bob",
+            "open the settings page and change the color of the button",
+            "call dana about the contract and call bob about the invoice",
+            "we never tested the export button on the old phone",
+        ] {
+            let words = spoken_words(raw);
+            for i in 0..words.len() {
+                if is_excusable_alone(&words, i) {
+                    continue;
+                }
+                let out: Vec<&str> =
+                    words.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, w)| w.text.as_str()).collect();
+                assert_eq!(dropped_content_words(raw, &out.join(" ")), [words[i].text.as_str()], "{raw:?}");
+                deletions += 1;
+            }
+        }
+        assert!(deletions >= 25, "the sentences must exercise real content words: {deletions}");
+    }
+
+    #[test]
+    fn polish_mode_and_long_inputs_are_not_checked_for_dropped_content() {
+        let raw = "please email the invoice to dana";
+        let out = "Please the invoice to Dana.";
+        assert_eq!(accept_generation(raw, out.to_string(), Mode::Polish, &[], false), out);
+        // One word over the limit; one content word lost.
+        let long = format!("{} email", words(DROP_GUARD_MAX_WORDS, "word"));
+        let long_out = words(DROP_GUARD_MAX_WORDS, "word");
+        assert_eq!(accept_generation(&long, long_out.clone(), Mode::Clean, &[], false), long_out);
+    }
+
+    #[test]
+    fn dropped_content_handles_degenerate_text() {
+        for (raw, out) in [("", ""), ("  \n", ""), ("", "Hello"), ("...", "?!"), ("um uh", ""), ("'' ' ’", "'")] {
+            assert_eq!(dropped_content_words(raw, out), [""; 0], "{raw:?} -> {out:?}");
+        }
+        assert_eq!(dropped_content_words("send it", "   "), ["send"]);
+        // Multi-byte text on either side of every comparison must not split a char.
+        assert_eq!(dropped_content_words("un café très élégant", "Un café très élégant."), [""; 0]);
+        let _ = dropped_content_words("éé éàé 会議 会 ǅ straße", "é éé 議会 会議 strasse ééà");
     }
 
     /// 30 sentences of 10 words.
