@@ -300,8 +300,8 @@ just in CI's pipe unit tests.
 Long files still go through the chunked path and word times run continuously
 across chunk boundaries — measured on a 97s clip (four chunks, 274 words):
 no backward step at any seam, last word ending at 96.85s, RTF 0.113, 6.7GB
-peak RSS. One quirk if you build captions on it: the word list joins a
-numeral to the word before it (`at478` where the text reads `at 478`).
+peak RSS. Numerals and amounts are words of their own, so `at 478` is two
+entries (v0.4.0 joined them as `at478`).
 
 **History records how fast each dictation was (v0.4.0).** Every row in
 `~/.config/vzt-flow/history.jsonl` now carries a real `rtf` (speech-model time
