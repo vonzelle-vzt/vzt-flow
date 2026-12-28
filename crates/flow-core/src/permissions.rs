@@ -51,8 +51,8 @@ mod macos {
         /// `enum`s (ABI `int` → `c_int`).
         fn IOHIDCheckAccess(request: c_int) -> c_int;
         /// `bool IOHIDRequestAccess(IOHIDRequestType)` — prompts the user the
-        /// first time (like `probe_microphone` triggering the mic prompt);
-        /// afterwards it just returns the current grant without re-prompting.
+        /// first time; afterwards it just returns the current grant without
+        /// re-prompting.
         fn IOHIDRequestAccess(request: c_int) -> bool;
     }
 
