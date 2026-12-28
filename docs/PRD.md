@@ -52,10 +52,12 @@ extended (a concurrent workstream may be mid-merge)
 | Per-app profiles | ✅ | `profiles.toml`, macOS bundle IDs (optional `*` prefix match) → mode/tone pair, resolved via `NSWorkspace` (bundle ID only — no screenshot, no window content). Seeded: Terminal/iTerm2/Warp → `code`; Mail → `clean`/`formal`; Slack → `clean`/`casual`; everything else → `[default]` (`clean`/`neutral`). |
 | Personal dictionary | ✅ | `dictionary.json`, fuzzy (Levenshtein, budget `len/4`/word) for terms 4+ chars, exact-match only below that. Applied before cleanup/code-mode. Seeded with the project's own stack (Supabase, Whop, Vercel, Tauri, Parakeet, ...). |
 | Snippets | ✅ | `snippets.json`, trigger phrase → fixed expansion, fires only when the trigger is the *entire* cleaned transcript (or `"insert <trigger>"`). Applied after cleanup. |
-| History | ✅ | `history.jsonl`; `flow history -n <N>` and the tray's "Copy last transcript." |
+| History | ✅ | `history.jsonl`; `flow history -n <N>` and the tray's "Copy last transcript." Since v0.4.0 each row records a real `rtf` (speech-model time ÷ audio length, summed over rolling chunks and the release tail, model load excluded) and an optional `latency_ms` (key release → text handed off for pasting). Rows from before v0.4.0 have `rtf: 0` and no `latency_ms`; they still parse. |
+| Word-level timestamps | ✅ | Shipped v0.4.0. `flow transcribe --json <file>` returns `text`, `raw`, `duration_s`, `rtf`, `segments` and a `words` array (start/end per word); the MCP `transcribe_file` tool exposes the same with `format: "json"`. Works through the chunked path with continuous times across seams — measured on a 97.07s clip: 4 chunks, 274 words, monotonic starts, last end 96.85s, RTF 0.113, 6.72GB peak RSS. Known quirk: a numeral is joined to the preceding word in `words` (`at478`), so `words` can be shorter than the text's word count. |
 | CLI + daemon socket | ✅ | `flow listen/transcribe/models/doctor/status/toggle/cancel/history` plus hidden diagnostics `paste-test`/`clean-test`/`code-test`. Daemon-first (drives the desktop app's overlay) with a fully standalone fallback (no daemon required). Transport is a Unix domain socket on macOS/Linux and a **Windows named pipe** (`\\.\pipe\vzt-flow-daemon`, shipped `11493ce`+`519004f`+`3ca31c8`) — so `flow` and the MCP server are daemon-first on Windows too. CI-unit-tested (real pipe connect + status round trip); the full desktop-app-as-daemon path was **verified on real Windows 11 hardware (2026-07-10)**. |
-| MCP voice input for Claude Code | ✅ | `mcp/src/index.ts`: `listen`, `transcribe_file`, `dictation_history` tools, backed by the daemon socket when available, standalone `flow` CLI otherwise. The headline differentiator — no other dictation product exposes an MCP tool for coding agents. |
+| MCP voice input for Claude Code | ✅ | `mcp/src/index.ts`: `listen`, `transcribe_file` (plain text, or per-word timings with `format: "json"`), `dictation_history`, `meeting_transcript` tools, backed by the daemon socket when available, standalone `flow` CLI otherwise. The headline differentiator — no other dictation product exposes an MCP tool for coding agents. |
 | Meeting transcription + summary | ✅ | `flow meeting` — dual-stream capture (ScreenCaptureKit for system/participant audio + mic), both transcribed by the same local Parakeet engine, speaker-labelled Markdown transcript with an echo filter (Jaccard similarity > 0.7 on time-overlapping lines) to dedupe your own mic picking up speaker audio. On stop, local Qwen3 appends a summary + action items. `meeting_transcript` MCP tool exposes transcripts to Claude Code. macOS-only (ScreenCaptureKit is a macOS 13+ framework). |
+| Meeting companion (notepad, PDF, interview coach) | ✅ | Shipped v0.4.0. The desktop app opens a notepad with the meeting, autosaves it to a `.notes.txt` sidecar and merges it into the transcript under `## My notes` on stop; the summary and notes are also written as a PDF on `~/Desktop`. Optional interview coaching shows a short local tip after each detected question (Qwen3-1.7B only, nothing leaves the machine); measured on the bench at 8/8 tips parsed, p50 1.72s, p95 2.12s against a 3s target — larger live prompts have measured slower. One resident LLM serves cleanup, summaries and coaching (`cleanup_manager`), with dictation cleanup taking priority. Known limit: a long-meeting summary can omit an early decision. See [MEETINGS.md](MEETINGS.md). |
 | Meeting auto-detect | ✅ | Shipped `308b899`. Background detector (`crates/flow-core/src/meeting/detect.rs`) combines a frontmost-app rule table (Zoom/Meet/Teams, localized-dash-tolerant) with mic-live signal (CoreAudio `kAudioDevicePropertyDeviceIsRunningSomewhere`) via a debounced state machine (2 polls to start, 3 absent polls to end; mute never ends a meeting) — 100% local, titles-only, no screenshots/OCR. Tray **Meeting auto-detect ▸ Ask/Auto/Off** submenu, persisted as `meeting_auto` in `config.toml`. "Ask" prompts via a system notification; "Auto" starts `flow meeting` immediately. |
 | Long-audio chunking | ✅ | Shipped `4757636`. `transcribe-rs`'s bundled Parakeet engine has **no internal audio chunking** (`supports_streaming: false`) and quadratic memory growth (see Non-functional/memory below) — recordings longer than ~35s are transparently split into ~30s silence-cut chunks (`crates/flow-core/src/chunking.rs`) and transcribed sequentially, bounding peak memory to a single chunk regardless of total length. Measured on a real ~7min (438s) clip: **~32.5s wall time, RTF 0.074, ~8.9GB peak RSS**. |
 | Rolling transcription (transcribe-during-recording) | ✅ | Shipped `f3618e8`. `crates/flow-core/src/rolling.rs`. For long holds, silence-completed chunks are cut (reusing the chunker's `plan_cut` + seam-dedup) and transcribed on the shared engine **while recording continues**, so at release only the final <35s tail runs. Measured on a ~7min45s (465s) M5 clip: end-latency after release **25.15s → 0.53s** (batch vs. rolling), identical 7745-char transcript, 15 chunks transcribed during recording. Audio is streamed via an incremental resampler and dropped per-chunk so the capture buffer stays small (peak RSS remains ONNX-inference-bound, ~11GB, unchanged). A subdued live-preview line shows the raw tail during recording. Config `rolling_transcription` (default on); recordings <35s are unaffected (no chunks → single transcribe at release). Verify with hidden `flow rolling-test <file>`. |
@@ -94,7 +96,16 @@ three runs, but direct socket transcription was 5.177s cold / 0.315s warm,
 versus 4.22s / 0.28s in the installed baseline. The socket route bypasses
 recording-start warmup; these results do not establish a cold hotkey speedup.
 Ten toggle/cancel trials all returned to idle, with 0.091s median toggle time.
-Physical hold/release-to-paste acceptance is still pending for the ad-hoc build.
+
+**As released in v0.4.0 (notarized build, 2026-12-28).** Offline, on a loaded
+machine: a 4.0s clip transcribed at RTF 0.13–0.14 with 2.2–2.6GB peak RSS; a
+97s clip through the chunked path at RTF 0.113 with 6.7GB peak RSS; warm
+`clean` cleanup of a short sentence in 0.43s. The first physical hold-to-talk
+dictation on the installed build (4.0s of speech into a terminal) recorded RTF
+0.166 and **1,078ms from key release to paste** in history — the first press
+after a restart, so it is an upper figure, not a warm one. A warm
+release-to-paste figure has not been collected yet; history now records it on
+every dictation, so it can be read from there rather than measured by hand.
 
 ### Memory budget, including the quadratic-ASR lesson
 
@@ -271,8 +282,18 @@ rebuilds still drop them.
   capture source is missing. See [docs/USAGE-Linux.md](USAGE-Linux.md).
 - **Apple `SpeechAnalyzer` as an alternate ASR engine** — an on-device Apple
   framework alternative to Parakeet, not yet integrated.
-- **A "polish for Claude Code" cleanup mode** — tuned for dictating prompts
-  to an agent rather than prose for a human reader.
+- **A `prompt` cleanup mode** — tuned for dictating instructions to a coding
+  agent rather than prose for a human reader. Attempted for v0.4.0 and not
+  shipped. Replayed against 150 Terminal and 150 Orca dictations from real
+  history, the first wording left fillers in and shrank more outputs than
+  `clean` (4 vs. 2 under 70% of input length on Terminal rows); the second
+  removed fillers but shrank 9, most of them real content lost. Identifier
+  preservation was no better than `clean` either (100% on Terminal for all
+  three; 91.1% / 93.7% / 89.9% on Orca). The replay harness
+  (`cleanup_replay --mode`) is the bar any retry has to clear.
+- **Cleanup that cannot shorten a dictation** — the same replay showed `clean`
+  itself cutting 2 of 150 Terminal dictations to under 70% of their length,
+  and the output-length guard skips inputs of 40 words or fewer.
 - **Command mode ("rewrite selection")** — voice-driven editing of existing
   text/code rather than only inserting new dictation.
 - **Streaming partial insertion** — today the full transcript pastes after

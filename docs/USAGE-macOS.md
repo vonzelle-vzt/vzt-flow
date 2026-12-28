@@ -611,6 +611,8 @@ flow transcribe <file> [--mode raw|clean|polish|code]
     # Transcribe an existing audio file (.wav, or anything ffmpeg can read).
     # --mode is optional; with none given, only dictionary correction runs
     # (no code-mode/cleanup pass). (--clean is accepted as an alias for --mode.)
+    # --json prints text, segments, a `words` array (start/end per word) and
+    # `rtf` instead of plain text.
 
 flow models download [parakeet-v3|cleanup] [--force]
     # Download a model (defaults to parakeet-v3 if no argument given).
@@ -640,7 +642,9 @@ flow cancel
 flow history [-n 20]
     # Recent dictations: timestamp, duration, mode, frontmost app, and the
     # pasted text. Reads from the daemon if reachable, else directly from
-    # ~/.config/vzt-flow/history.jsonl.
+    # ~/.config/vzt-flow/history.jsonl. Each row in that file also has `rtf`
+    # (speech-model time / audio length) and, from v0.4.0, `latency_ms`
+    # (key release to paste hand-off).
 ```
 
 Hidden diagnostic commands (not shown in `--help`, but real and useful):
@@ -687,7 +691,7 @@ locations `/usr/local/bin/flow` and `~/.local/bin/flow`, then the dev-tree
 | Tool | Args | Behavior |
 |---|---|---|
 | `listen` | `mode` (raw/clean/polish/code, default `clean`), `max_seconds` (default `120`, up to `600`) | Records from the mic and returns the transcribed, cleaned text |
-| `transcribe_file` | `path` (absolute path) | Transcribes an existing audio file through dictionary correction |
+| `transcribe_file` | `path` (absolute path), `format` (`text` default, or `json`) | Transcribes an existing audio file through dictionary correction; `json` adds per-word start/end times and `rtf` |
 | `dictation_history` | `n` (default `10`) | Returns recent dictation history entries |
 | `meeting_transcript` | `meeting` (numeric index, `0` = latest, or a filename; default `0`) | Reads a local `flow meeting` transcript (long ones truncated to head + tail) — read, summarize, or pull action items from a call |
 
