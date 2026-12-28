@@ -199,7 +199,7 @@ mod llama_impl {
     use llama_cpp_2::llama_backend::LlamaBackend;
     use llama_cpp_2::llama_batch::LlamaBatch;
     use llama_cpp_2::model::params::LlamaModelParams;
-    use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaChatTemplate, LlamaModel};
+    use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
     use llama_cpp_2::sampling::LlamaSampler;
     use std::num::NonZeroU32;
 
@@ -272,10 +272,11 @@ mod llama_impl {
                 .new_context(&self.backend, ctx_params)
                 .context("failed to create llama context")?;
 
-            let tokens = self
-                .model
-                .str_to_token(&prompt, AddBos::Always)
-                .context("failed to tokenize prompt")?;
+            // `add_special = true, parse_special = true`: BOS if the model is
+            // configured for one, and the chat template's `<|im_start|>`-style
+            // markers tokenized as control tokens rather than plain text.
+            let vocab = self.model.vocab();
+            let tokens = vocab.tokenize(prompt.as_bytes(), true, true);
             if tokens.is_empty() {
                 return Ok((String::new(), false));
             }
@@ -342,13 +343,21 @@ mod llama_impl {
                 }
                 let token = sampler.sample(&llama_ctx, batch.n_tokens() - 1);
                 sampler.accept(token);
-                if self.model.is_eog_token(token) {
+                if vocab.is_eog(token) {
                     break;
                 }
-                let piece = self
-                    .model
-                    .token_to_piece(token, &mut decoder, true, None)
-                    .context("failed to decode token")?;
+                let bytes = vocab.token_to_piece(token, true, None);
+                // llama.cpp reports an unknown token type as a zero-length
+                // piece; fail the generation (raw fallback) rather than
+                // silently decode on past it.
+                anyhow::ensure!(!bytes.is_empty(), "failed to decode token {token}: unknown token type");
+                // Sized and decoded exactly as llama-cpp-2 0.1.151 did inside
+                // `token_to_piece`, so moving off it changes no output. Known
+                // limitation carried over with it: `bytes.len()` is too small
+                // for a character split across tokens (e.g. an emoji), which
+                // is then dropped — `max_utf8_buffer_length` would keep it.
+                let mut piece = String::with_capacity(bytes.len());
+                let _ = decoder.decode_to_string(&bytes, &mut piece, false);
                 output.push_str(&piece);
 
                 batch.clear();
