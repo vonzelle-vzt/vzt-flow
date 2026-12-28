@@ -931,7 +931,7 @@ jobs:
         run: |
           set -eu
           sudo apt-get install -y squashfs-tools
-          APPIMAGE=$(find "$PWD/target/x86_64-unknown-linux-gnu/release/bundle/appimage" -name '*.AppImage' | head -n1)
+          APPIMAGE=$(find "$PWD/target/x86_64-unknown-linux-gnu/release/bundle/appimage" -name '*.AppImage' ! -name 'linuxdeploy*' | head -n1)
           if [ -z "$APPIMAGE" ]; then
             echo "::error::No .AppImage found under bundle/appimage"
             exit 1
@@ -1033,13 +1033,22 @@ jobs:
         run: |
           mkdir -p out
           find target/x86_64-unknown-linux-gnu/release/bundle \
-            \( -name '*.deb' -o -name '*.AppImage' -o -name '*.AppImage.zsync' \) -exec cp {} out/ \;
+            \( -name '*.deb' -o -name '*.AppImage' -o -name '*.AppImage.zsync' \) \
+            ! -name 'linuxdeploy*' -exec cp {} out/ \;
           echo "Linux bundle artifacts (name + size):"
           ls -la out
           if [ -z "$(ls -A out)" ]; then
             echo "No .deb/.AppImage found — bundle tree:" >&2
             find target -maxdepth 6 -name bundle -type d >&2 || true
             exit 1
+          fi
+          # Tauri keeps its build tools under bundle/appimage/tools/, so only
+          # the app's own AppImage may ever become an artifact.
+          if ls out | grep -qi '^linuxdeploy'; then
+            echo "::error::linuxdeploy build tool collected as a release artifact"; exit 1
+          fi
+          if [ "$(find out -maxdepth 1 -name '*.AppImage' | wc -l)" -ne 1 ]; then
+            echo "::error::expected exactly one .AppImage in out"; ls -la out; exit 1
           fi
 
       - name: Prune MCP node_modules to production deps

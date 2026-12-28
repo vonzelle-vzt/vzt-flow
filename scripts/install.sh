@@ -177,7 +177,7 @@ download_with_token() {
 import json, sys
 data = json.load(sys.stdin)
 for a in data.get("assets", []):
-    print(f"{a[\"name\"]}\t{a[\"url\"]}")
+    print(a["name"] + "\t" + a["url"])
 ' 2>/dev/null || printf '')
 
   die "no release asset matching '$pattern' found for ${REPO}"
@@ -202,7 +202,7 @@ install_linux() {
   if command -v apt-get >/dev/null 2>&1 && command -v dpkg >/dev/null 2>&1; then
     kind="deb"; bundle_pattern="*.deb"
   else
-    kind="appimage"; bundle_pattern="*.AppImage"
+    kind="appimage"; bundle_pattern="VZT*Flow*.AppImage"
   fi
 
   log "fetching latest release assets for ${REPO} (Linux x86_64, ${kind})"
@@ -210,7 +210,7 @@ install_linux() {
   fetch_asset "$CLI_PATTERN"
 
   local bundle tarball
-  bundle="$(find "$WORKDIR" -maxdepth 1 \( -name '*.deb' -o -name '*.AppImage' \) | head -n1)"
+  bundle="$(find "$WORKDIR" -maxdepth 1 \( -name '*.deb' -o -name '*.AppImage' \) ! -name 'linuxdeploy*' | head -n1)"
   [ -n "$bundle" ] || die "download succeeded but no .deb/.AppImage found in $WORKDIR"
   tarball="$WORKDIR/$CLI_PATTERN"
   [ -f "$tarball" ] || die "download succeeded but CLI tarball not found in $WORKDIR"
