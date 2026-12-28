@@ -6,6 +6,21 @@ versioning](https://semver.org/). Numbers quoted below were measured on this
 repo's dev hardware (M5 MacBook Air) unless noted — see `README.md` /
 `docs/PRD.md` for the full methodology.
 
+## [Unreleased]
+
+**Short dictations no longer lose a word to cleanup without anyone noticing.**
+Asked to tidy "um so I think we should uh move the the meeting to friday", the
+cleanup model removed the "uh" and the verb next to it, and pasted "…we should
+the the meeting to friday". VZT Flow now compares the cleaned text with what
+you said. If a word that carries meaning is missing (a verb, a noun, a number, a
+"not"), it pastes your own words, uncleaned, instead. Removing fillers and
+repeated words, fixing grammar and rewriting numbers still work as before.
+
+This covers `clean` mode and dictations of up to 40 words; longer ones keep the
+existing check, which only catches a large loss. The trade-off: a short
+dictation where the cleanup left out a sentence you had said twice, or a phrase
+you abandoned halfway, now also comes back uncleaned.
+
 ## [0.4.0] — 2026-12-28
 
 **Meetings get a notepad, a PDF and optional interview coaching; `flow

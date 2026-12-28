@@ -224,6 +224,15 @@ inventing a second fallback path. Note `dictionary::correct()` has already run
 deterministically before cleanup (`coordinator.rs`, `daemon.rs`), so the prompt
 copy of the term list is a best-effort second pass, not the mechanism.
 
+`dropped_content_words` is the guard for the opposite failure, a word going
+*missing* ("move" deleted along with the "uh" beside it), and follows the same
+contract. Clean mode only, inputs of `DROP_GUARD_MAX_WORDS` (40) or fewer. It
+knowingly refuses some harmless edits, so before loosening an excuse rule run
+`cleanup_replay --offline ~/.config/vzt-flow/history.jsonl` (no model, instant)
+and read what the change lets through. History's `raw_text` is from *before*
+`dictionary::correct()`; the harness re-applies it, and any other comparison of
+`raw_text` with `clean_text` must too, or dictionary fixes look like LLM losses.
+
 ⚠️ An input-side check cannot catch this. The 0.2.0 `raw.trim().is_empty()`
 guard covers a silent key-press and still works, but these failures all had
 healthy, non-empty input.
