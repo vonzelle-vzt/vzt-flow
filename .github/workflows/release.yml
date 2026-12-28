@@ -691,6 +691,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
+      # ort-sys's build script links the onnxruntime DLLs into target/<profile>,
+      # .../examples and .../deps, and unwraps the result. On a cold target
+      # with current stable cargo, `examples` does not exist yet when the
+      # script runs, so every uncached Windows build died with "The system
+      # cannot find the path specified" (ort-sys build/dynamic_link.rs). It
+      # only ever passed because rust-cache restored a target dir that already
+      # had those directories. Create them up front.
+      - name: Pre-create cargo output dirs (ort-sys panics on a cold target)
+        shell: bash
+        run: |
+          mkdir -p target/release/examples target/release/deps \
+                   target/x86_64-pc-windows-msvc/release/examples \
+                   target/x86_64-pc-windows-msvc/release/deps
       - uses: actions/setup-node@v4
         with:
           node-version: 24
