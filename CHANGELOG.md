@@ -6,7 +6,10 @@ versioning](https://semver.org/). Numbers quoted below were measured on this
 repo's dev hardware (M5 MacBook Air) unless noted — see `README.md` /
 `docs/PRD.md` for the full methodology.
 
-## [Unreleased]
+## [0.4.1] — 2026-12-28
+
+**Dictation stops changing your words without telling you.** Three separate
+faults could do that; all three are fixed, along with the installer.
 
 **Short dictations no longer lose a word to cleanup without anyone noticing.**
 Asked to tidy "um so I think we should uh move the the meeting to friday", the
@@ -20,6 +23,40 @@ This covers `clean` mode and dictations of up to 40 words; longer ones keep the
 existing check, which only catches a large loss. The trade-off: a short
 dictation where the cleanup left out a sentence you had said twice, or a phrase
 you abandoned halfway, now also comes back uncleaned.
+
+**Ordinary words are no longer turned into product names.** The dictionary
+accepted near misses of any term of four letters or more, and of the listed
+mishearings too, so "try" became "Tauri" and "who" became "Whop". Hints now
+match exactly, and only names of eight letters or more forgive a one-letter
+slip. If a short name such as Whop or Stripe is misheard in a new way, add that
+spelling as a hint in `dictionary.json`.
+
+**Emoji survive cleanup.** A character the model produced in more than one piece
+was dropped; it is now put back together.
+
+**Amounts and numbers are spaced properly.** Dictated amounts keep the space in
+front of `$`, `€` and `£` ("is $1,482.37", not "is$1,482.37"). In
+`flow transcribe --json`, a number is its own entry in `words` instead of being
+joined to the word before it. The first word of a clip can still have zero
+duration.
+
+**A dictation no longer waits behind a meeting summary.** After being
+interrupted twice, a summary could not be interrupted again, so a dictation
+could time out and paste uncleaned. Dictations can now interrupt it up to ten
+times before it is allowed to finish.
+
+**The installer can upgrade an existing copy.** Run as `curl … | bash`, its
+"overwrite?" question read the script itself instead of the keyboard and
+stopped. It now asks in the terminal, and explains what to do if there is none.
+The one-line examples in the README that set options are corrected as well.
+On Linux, the installer could pick up a build tool that had been published with
+the release instead of the app; those files are no longer published.
+
+**MCP server.** Updated the MCP SDK, which clears all 9 known-vulnerability
+warnings from `npm audit`, and the server now reports its real version.
+
+Dependency updates: `llama-cpp-2` 0.1.161, `sha2` 0.11, Tauri 2.11.6 and other
+minor and patch updates, plus the GitHub Actions used to build releases.
 
 ## [0.4.0] — 2026-12-28
 
