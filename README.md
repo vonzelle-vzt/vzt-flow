@@ -270,7 +270,8 @@ invokes `listen` directly — no alt-tabbing out to a separate dictation app.
 It talks to the running desktop app's daemon socket when available (driving
 the same overlay you see everywhere else), falling back to the standalone
 `flow` CLI otherwise. Three more tools ship alongside it: `transcribe_file`
-(an existing audio file), `dictation_history` (recent dictations), and
+(an existing audio file; pass `format: "json"` for a start and end time on
+every word), `dictation_history` (recent dictations), and
 `meeting_transcript` (read/summarize a `flow meeting` transcript by index or
 filename).
 
@@ -279,6 +280,7 @@ filename).
 ```bash
 flow listen --mode clean | pbcopy      # dictate straight to the clipboard
 flow transcribe recording.wav          # transcribe an existing file
+flow transcribe --json recording.wav   # same, plus per-word timestamps and speed
 flow history -n 20                     # recent dictations
 flow doctor                            # environment/model/daemon diagnostics
 ```
@@ -292,6 +294,22 @@ path runs over a native named pipe (`\\.\pipe\vzt-flow-daemon`), so
 `flow status`/`toggle`/`cancel`/`listen` and the MCP server are daemon-first
 there too — verified end to end on real Windows hardware (2026-07-10), not
 just in CI's pipe unit tests.
+
+**Word-level timestamps (v0.4.0).** `flow transcribe --json` returns `text`,
+`segments`, a `words` array with a start and end time per word, and `rtf`.
+Long files still go through the chunked path and word times run continuously
+across chunk boundaries — measured on a 97s clip (four chunks, 274 words):
+no backward step at any seam, last word ending at 96.85s, RTF 0.113, 6.7GB
+peak RSS. One quirk if you build captions on it: the word list joins a
+numeral to the word before it (`at478` where the text reads `at 478`).
+
+**History records how fast each dictation was (v0.4.0).** Every row in
+`~/.config/vzt-flow/history.jsonl` now carries a real `rtf` (speech-model time
+÷ audio length, model load excluded) and a `latency_ms` (key release → text
+handed off for pasting). Rows written before v0.4.0 have `rtf: 0` and no
+`latency_ms`. The first dictation on the notarized v0.4.0 build recorded RTF
+0.166 and 1,078ms for 4.0s of speech; that was the first press after a
+restart, so it includes whatever model load the hold did not cover.
 
 ### Resource discipline
 
@@ -889,8 +907,16 @@ require a restart: [docs/USAGE-macOS.md#config-reference-configtoml](docs/USAGE-
 - Windows per-app profiles + `clean`/`polish` cleanup LLM (still macOS-only;
   the daemon control socket already works on Windows over a named pipe)
 - Apple's on-device `SpeechAnalyzer` as an alternate ASR engine option
-- A dedicated "polish for Claude Code" cleanup mode tuned for dictating
-  prompts rather than prose
+- A dedicated `prompt` cleanup mode tuned for dictating instructions to a
+  coding agent rather than prose. Attempted for v0.4.0 and **not shipped**: two
+  instruction wordings were replayed against 300 real Terminal/Orca dictations
+  and neither beat `clean` — the first left fillers in, the second removed them
+  but dropped real content. It needs a better approach, not just a better
+  prompt.
+- Cleanup should never shorten what you said: `clean` cut 2 of 150 replayed
+  dictations to under 70% of their length, and the output-length guard skips
+  inputs of 40 words or fewer
+- Word timestamps: keep numerals as their own entry in `words`
 - Command mode ("rewrite selection") — voice-driven editing of existing
   text/code rather than only inserting new dictation
 
