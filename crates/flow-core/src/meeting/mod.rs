@@ -970,6 +970,7 @@ mod session {
 
     use anyhow::{Context, Result};
 
+    use crate::audio::{open_default_mic, MicEvent, MicStream, OpenMic, ReopenMic};
     use crate::dictionary;
     use crate::engine::{ParakeetTranscriber, Transcriber};
     use crate::models::parakeet_model_dir;
@@ -1106,7 +1107,8 @@ mod session {
         let mic = std::thread::Builder::new()
             .name("vzt-flow-meeting-mic".into())
             .spawn(move || {
-                let result = run_mic_source(open_mic, MIC_TIMING, &mic_flush, &mic_stop);
+                let open: OpenMic = Arc::new(open_default_mic);
+                let result = run_mic_source(&open, MIC_TIMING, &mic_flush, &mic_stop);
                 // Only a microphone that could not be opened at the start
                 // ends the meeting; one lost later is reconnected.
                 if result.is_err() {
@@ -1249,29 +1251,10 @@ mod session {
         write_released(&writer, &coach, buffer.drain_all(), Instant::now());
     }
 
-    /// What a microphone stream delivers. One channel carries both kinds, so
-    /// audio captured before a fault is always handled before the fault.
-    enum MicEvent {
-        /// Interleaved samples, and when the device handed them over.
-        Block(Instant, Vec<f32>),
-        /// The stream is dead and will deliver nothing more.
-        Lost(String),
-    }
-
-    /// An open microphone, in the device's own rate and channel count.
-    struct MicStream<G> {
-        rate: u32,
-        channels: usize,
-        events: mpsc::Receiver<MicEvent>,
-        /// Keeps the capture running; dropping it closes the device.
-        guard: G,
-    }
-
     /// Reconnect pacing, injected so tests don't sleep for seconds.
     #[derive(Clone, Copy)]
     struct MicTiming {
-        /// Wait before every reopen attempt, the first included: the default
-        /// input is often still switching when the old device reports its loss.
+        /// Wait before each reopen attempt.
         retry: Duration,
         /// How long a reopened stream may stay silent before it counts as a
         /// failed attempt. A device that dies while being opened can come up
@@ -1291,67 +1274,6 @@ mod session {
         Lost { error: String, delivered_audio: bool },
     }
 
-    /// Opens the current default input device and starts capturing from it.
-    fn open_mic() -> Result<MicStream<cpal::Stream>> {
-        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-        use cpal::{SampleFormat, StreamConfig};
-
-        use crate::audio::{i16_to_f32, stream_error_ends_capture, u16_to_f32};
-
-        let host = cpal::default_host();
-        let device = host
-            .default_input_device()
-            .context("no default input (microphone) device found")?;
-        let config = device
-            .default_input_config()
-            .context("failed to read default input config")?;
-        let sample_format = config.sample_format();
-        let stream_config: StreamConfig = config.into();
-        let rate = stream_config.sample_rate;
-        let channels = stream_config.channels as usize;
-
-        let (data_tx, events) = mpsc::channel();
-        let error_tx = data_tx.clone();
-        let err_fn = move |err: cpal::Error| {
-            if stream_error_ends_capture(&err) {
-                let _ = error_tx.send(MicEvent::Lost(err.to_string()));
-            } else {
-                eprintln!("[vzt-flow] mic stream notice: {err}");
-            }
-        };
-        let stream = match sample_format {
-            SampleFormat::F32 => device.build_input_stream(
-                stream_config,
-                move |data: &[f32], _| {
-                    let _ = data_tx.send(MicEvent::Block(Instant::now(), data.to_vec()));
-                },
-                err_fn,
-                None,
-            ),
-            SampleFormat::I16 => device.build_input_stream(
-                stream_config,
-                move |data: &[i16], _| {
-                    let _ = data_tx.send(MicEvent::Block(Instant::now(), i16_to_f32(data)));
-                },
-                err_fn,
-                None,
-            ),
-            SampleFormat::U16 => device.build_input_stream(
-                stream_config,
-                move |data: &[u16], _| {
-                    let _ = data_tx.send(MicEvent::Block(Instant::now(), u16_to_f32(data)));
-                },
-                err_fn,
-                None,
-            ),
-            other => anyhow::bail!("unsupported mic sample format: {other:?}"),
-        }
-        .context("failed to build mic input stream")?;
-        stream.play().context("failed to start mic stream")?;
-
-        Ok(MicStream { rate, channels, events, guard: stream })
-    }
-
     /// Microphone capture loop: forwards `Me` chunks until `stop`,
     /// reconnecting to whatever the default input device is by then each time
     /// the stream is lost (headphones unplugged, sample rate changed).
@@ -1359,48 +1281,43 @@ mod session {
     /// Errors only if the microphone can't be opened at the start. After that
     /// a missing microphone costs the `Me` side for as long as it is gone,
     /// never the meeting.
-    fn run_mic_source<G>(
-        mut open: impl FnMut() -> Result<MicStream<G>>,
+    fn run_mic_source(
+        open: &OpenMic,
         timing: MicTiming,
         flush_tx: &mpsc::Sender<(Chunk, Instant)>,
         stop: &AtomicBool,
     ) -> Result<()> {
-        let mut stream = Some(open()?);
+        let mut stream = open()?;
         // When `Me` offset zero happened. `pump_mic` moves it to the first
         // captured sample, which is where a chunker starts counting; this
         // value only stands if the first stream dies before delivering any.
         let mut zero = Instant::now();
         let mut reopened = false;
         loop {
-            if let Some(live) = stream.take() {
-                match pump_mic(live, timing, reopened, &mut zero, flush_tx, stop) {
-                    MicEnd::Stopped => return Ok(()),
-                    MicEnd::Lost { error, delivered_audio } => {
-                        // A reopened stream that never delivered is one more
-                        // failed attempt at the loss already logged.
-                        if delivered_audio || !reopened {
-                            eprintln!(
-                                "[vzt-flow] microphone lost ({error}); the meeting continues \
-                                 while it reconnects"
-                            );
-                        }
+            match pump_mic(stream, timing, reopened, &mut zero, flush_tx, stop) {
+                MicEnd::Stopped => return Ok(()),
+                MicEnd::Lost { error, delivered_audio } => {
+                    // A reopened stream that never delivered is one more
+                    // failed attempt at the loss already logged.
+                    if delivered_audio || !reopened {
+                        eprintln!(
+                            "[vzt-flow] microphone lost ({error}); the meeting continues \
+                             while it reconnects"
+                        );
                     }
                 }
-                reopened = true;
             }
+            reopened = true;
 
-            let retry_at = Instant::now() + timing.retry;
-            loop {
+            let reopening = ReopenMic::start(Arc::clone(open), timing.retry);
+            stream = loop {
                 if stop.load(Ordering::SeqCst) {
                     return Ok(());
                 }
-                let left = retry_at.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
+                if let Some(stream) = reopening.poll(Duration::from_millis(50)) {
+                    break stream;
                 }
-                std::thread::sleep(left.min(Duration::from_millis(50)));
-            }
-            stream = open().ok();
+            };
         }
     }
 
@@ -1410,8 +1327,8 @@ mod session {
     /// The mic chunker keeps the documented [`SILENCE_HOLD_SECS`] hold in
     /// every mode — the interview-mode hold is a `Them`-only policy, not a
     /// global threshold change.
-    fn pump_mic<G>(
-        stream: MicStream<G>,
+    fn pump_mic(
+        stream: MicStream,
         timing: MicTiming,
         reopened: bool,
         zero: &mut Instant,
@@ -1630,16 +1547,16 @@ mod session {
 
     #[cfg(test)]
     mod tests {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{mpsc, Arc};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc, Mutex};
         use std::time::{Duration, Instant};
 
         use anyhow::Result;
 
         use super::super::pipeline::{ChunkPipeline, Decision};
         use super::{
-            run_mic_source, Chunk, MicEvent, MicStream, MicTiming, Source, SourceStats,
-            STATS_REPORT_SECS,
+            run_mic_source, Chunk, MicEvent, MicStream, MicTiming, OpenMic, Source,
+            SourceStats, STATS_REPORT_SECS,
         };
 
         /// One second of 16 kHz mono at a constant amplitude.
@@ -1711,16 +1628,20 @@ mod session {
         /// its result with every chunk it forwarded. The attempt after the
         /// script's last one stops the meeting.
         fn run_script(script: Vec<Open>) -> (Result<()>, Vec<Chunk>) {
-            let stop = AtomicBool::new(false);
+            let stop = Arc::new(AtomicBool::new(false));
+            // Cloned into every open stream, so its count says how many are.
             let device = Arc::new(());
-            let mut script = script.into_iter();
-            let (flush_tx, flush_rx) = mpsc::channel();
-            let result = run_mic_source(
-                || {
-                    assert!(!stop.load(Ordering::SeqCst), "reopened after the meeting stopped");
-                    assert_eq!(Arc::strong_count(&device), 1, "the dead stream is still open");
+            let overlapped = Arc::new(AtomicBool::new(false));
+            let open: OpenMic = {
+                let (stop, overlapped) = (Arc::clone(&stop), Arc::clone(&overlapped));
+                let device = Arc::downgrade(&device);
+                let script = Mutex::new(script.into_iter());
+                Arc::new(move || {
+                    if device.strong_count() > 1 {
+                        overlapped.store(true, Ordering::SeqCst);
+                    }
                     let (tx, events) = mpsc::channel();
-                    let (rate, channels, queued, tx_kept) = match script.next() {
+                    let (rate, channels, queued, tx_kept) = match script.lock().unwrap().next() {
                         Some(Open::Plays { rate, channels, events }) => (rate, channels, events, None),
                         Some(Open::Hangs) => (48_000, 1, Vec::new(), Some(tx.clone())),
                         Some(Open::Fails) => anyhow::bail!("no device"),
@@ -1732,13 +1653,15 @@ mod session {
                     for event in queued {
                         tx.send(event).unwrap();
                     }
-                    Ok(MicStream { rate, channels, events, guard: (Arc::clone(&device), tx_kept) })
-                },
-                FAST,
-                &flush_tx,
-                &stop,
-            );
+                    let guard = Box::new((device.upgrade(), tx_kept));
+                    Ok(MicStream { rate, channels, events, guard })
+                })
+            };
+            let (flush_tx, flush_rx) = mpsc::channel();
+            let result = run_mic_source(&open, FAST, &flush_tx, &stop);
             drop(flush_tx);
+            assert!(!overlapped.load(Ordering::SeqCst), "reopened with the dead stream still open");
+            assert_eq!(Arc::strong_count(&device), 1, "the mic must be released at the end");
             (result, flush_rx.into_iter().map(|(chunk, _)| chunk).collect())
         }
 
@@ -1857,32 +1780,48 @@ mod session {
             assert!((59.0..=60.0).contains(&chunks[0].start_offset), "{}", chunks[0].start_offset);
         }
 
-        #[test]
-        fn stopping_during_the_retry_wait_returns_promptly() {
+        /// Runs a meeting whose mic is lost at once and whose reopen reaches
+        /// `reopen`, stops it there, and returns how long the stop took.
+        fn stop_while_reopening(retry: Duration, reopen: fn()) -> Duration {
             let stop = Arc::new(AtomicBool::new(false));
             let (opened_tx, opened_rx) = mpsc::channel();
+            let opens = AtomicUsize::new(0);
+            let open: OpenMic = Arc::new(move || {
+                let first = opens.fetch_add(1, Ordering::SeqCst) == 0;
+                opened_tx.send(()).unwrap();
+                if !first {
+                    reopen();
+                }
+                let (tx, events) = mpsc::channel();
+                tx.send(lost()).unwrap();
+                Ok(MicStream { rate: 48_000, channels: 1, events, guard: Box::new(()) })
+            });
             let mic = {
                 let stop = Arc::clone(&stop);
-                std::thread::spawn(move || {
-                    let open = || {
-                        let (tx, events) = mpsc::channel();
-                        tx.send(lost()).unwrap();
-                        opened_tx.send(()).unwrap();
-                        Ok(MicStream { rate: 48_000, channels: 1, events, guard: () })
-                    };
-                    let timing = MicTiming { retry: Duration::from_secs(600), ..FAST };
-                    run_mic_source(open, timing, &mpsc::channel().0, &stop)
-                })
+                let timing = MicTiming { retry, ..FAST };
+                std::thread::spawn(move || run_mic_source(&open, timing, &mpsc::channel().0, &stop))
             };
             opened_rx.recv().unwrap();
-            std::thread::sleep(Duration::from_millis(50)); // let it reach the wait
+            // Either the reopen is under way, or this gives up waiting for it.
+            let _ = opened_rx.recv_timeout(Duration::from_millis(100));
 
             let stopped_at = Instant::now();
             stop.store(true, Ordering::SeqCst);
             mic.join().unwrap().expect("stopping without a mic is not an error");
+            stopped_at.elapsed()
+        }
+
+        #[test]
+        fn stopping_while_the_mic_is_lost_returns_promptly() {
             // ~50ms by design; the slack is for a loaded machine.
-            assert!(stopped_at.elapsed() < Duration::from_secs(2), "{:?}", stopped_at.elapsed());
-            assert!(opened_rx.try_recv().is_err(), "no reopen after stop");
+            let prompt = Duration::from_secs(2);
+            let took = stop_while_reopening(Duration::from_secs(60), || {});
+            assert!(took < prompt, "during the wait between attempts: {took:?}");
+            // CoreAudio can sit in an open for seconds.
+            let took = stop_while_reopening(Duration::from_millis(1), || {
+                std::thread::sleep(Duration::from_secs(60))
+            });
+            assert!(took < prompt, "during a blocked open: {took:?}");
         }
 
         #[test]

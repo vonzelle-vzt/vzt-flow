@@ -1,6 +1,7 @@
 //! Microphone capture + resampling to the 16 kHz mono f32 PCM that
 //! transcribe-rs engines expect.
 
+use std::any::Any;
 use std::io::{self, BufRead};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -39,7 +40,7 @@ const TEST_FEED_BLOCK: usize = TARGET_SAMPLE_RATE as usize / 50;
 /// Streams `samples` (16 kHz mono) into `data_tx` on an absolute real-time
 /// schedule, then silence, until the receiver is dropped at the end of the
 /// recording. See [`TEST_INPUT_WAV_ENV`].
-fn spawn_test_input_feeder(samples: Vec<f32>, data_tx: mpsc::Sender<Vec<f32>>) {
+fn spawn_test_input_feeder(samples: Vec<f32>, data_tx: mpsc::Sender<MicEvent>) {
     std::thread::Builder::new()
         .name("vzt-flow-test-input".into())
         .spawn(move || {
@@ -50,7 +51,7 @@ fn spawn_test_input_feeder(samples: Vec<f32>, data_tx: mpsc::Sender<Vec<f32>>) {
             let mut chunks = samples.chunks(TEST_FEED_BLOCK);
             loop {
                 let block = chunks.next().map(|c| c.to_vec()).unwrap_or_else(|| silence.clone());
-                if data_tx.send(block).is_err() {
+                if data_tx.send(MicEvent::Block(Instant::now(), block)).is_err() {
                     return; // recording ended
                 }
                 sent_blocks += 1;
@@ -139,6 +140,322 @@ pub(crate) fn stream_error_ends_capture(err: &cpal::Error) -> bool {
     )
 }
 
+/// What an open microphone delivers. One channel carries both kinds, so audio
+/// captured before a fault is always handled before the fault.
+pub(crate) enum MicEvent {
+    /// Interleaved samples, and when the device handed them over.
+    Block(
+        // Only meetings, which are macOS-only, place audio on a clock.
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))] Instant,
+        Vec<f32>,
+    ),
+    /// The stream is dead and will deliver nothing more.
+    Lost(String),
+}
+
+/// An open microphone, in the device's own rate and channel count.
+pub(crate) struct MicStream {
+    pub(crate) rate: u32,
+    pub(crate) channels: usize,
+    pub(crate) events: mpsc::Receiver<MicEvent>,
+    /// Keeps the capture running; dropping it closes the device.
+    pub(crate) guard: Box<dyn Any + Send>,
+}
+
+/// Opens a microphone. Injected so tests need no device, and shareable because
+/// [`ReopenMic`] calls it from a thread of its own.
+pub(crate) type OpenMic = Arc<dyn Fn() -> Result<MicStream> + Send + Sync>;
+
+/// Opens the current default input device and starts capturing from it.
+pub(crate) fn open_default_mic() -> Result<MicStream> {
+    let host = cpal::default_host();
+    let device = host
+        .default_input_device()
+        .context("no default input (microphone) device found")?;
+    let config = capture_config(&device).context("failed to read default input config")?;
+
+    let sample_format = config.sample_format();
+    let stream_config: StreamConfig = config.into();
+    let rate = stream_config.sample_rate;
+    let channels = stream_config.channels as usize;
+
+    let (data_tx, events) = mpsc::channel();
+    let error_tx = data_tx.clone();
+    let err_fn = move |err: cpal::Error| {
+        if stream_error_ends_capture(&err) {
+            let _ = error_tx.send(MicEvent::Lost(err.to_string()));
+        } else {
+            eprintln!("[vzt-flow] microphone notice: {err}");
+        }
+    };
+
+    let stream = match sample_format {
+        SampleFormat::F32 => device.build_input_stream(
+            stream_config,
+            move |data: &[f32], _| {
+                let _ = data_tx.send(MicEvent::Block(Instant::now(), data.to_vec()));
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::I16 => device.build_input_stream(
+            stream_config,
+            move |data: &[i16], _| {
+                let _ = data_tx.send(MicEvent::Block(Instant::now(), i16_to_f32(data)));
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::U16 => device.build_input_stream(
+            stream_config,
+            move |data: &[u16], _| {
+                let _ = data_tx.send(MicEvent::Block(Instant::now(), u16_to_f32(data)));
+            },
+            err_fn,
+            None,
+        ),
+        other => anyhow::bail!("unsupported sample format: {other:?}"),
+    }
+    .context("failed to build input stream")?;
+
+    stream.play().context("failed to start input stream")?;
+    Ok(MicStream { rate, channels, events, guard: Box::new(stream) })
+}
+
+/// A lost microphone being reopened, on a thread of its own: an open can block
+/// for seconds while the system is switching devices, and neither a Stop nor
+/// the end of a meeting may wait for that.
+///
+/// Tries every `retry` until the default input opens, waiting before the first
+/// attempt too: the default is often still changing when the old device
+/// reports its loss. Dropping this abandons the attempt, and a stream that
+/// still comes up afterwards is closed at once.
+pub(crate) struct ReopenMic {
+    opened: mpsc::Receiver<MicStream>,
+    wanted: Arc<AtomicBool>,
+}
+
+impl ReopenMic {
+    pub(crate) fn start(open: OpenMic, retry: Duration) -> Self {
+        let (opened_tx, opened) = mpsc::channel();
+        let wanted = Arc::new(AtomicBool::new(true));
+        let still_wanted = Arc::clone(&wanted);
+        let spawned = std::thread::Builder::new()
+            .name("vzt-flow-mic-reopen".into())
+            .spawn(move || loop {
+                std::thread::sleep(retry);
+                if !still_wanted.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Ok(stream) = open() {
+                    // Fails if abandoned meanwhile, which drops the stream.
+                    let _ = opened_tx.send(stream);
+                    return;
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("[vzt-flow] can't reopen the microphone: {e}");
+        }
+        Self { opened, wanted }
+    }
+
+    /// Waits up to `timeout` for the reopened stream.
+    pub(crate) fn poll(&self, timeout: Duration) -> Option<MicStream> {
+        match self.opened.recv_timeout(timeout) {
+            Ok(stream) => Some(stream),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // The thread died; keep the caller's loop paced regardless.
+                std::thread::sleep(timeout);
+                None
+            }
+        }
+    }
+}
+
+impl Drop for ReopenMic {
+    fn drop(&mut self) {
+        self.wanted.store(false, Ordering::SeqCst);
+    }
+}
+
+/// How a take rides out a lost microphone. Injected so tests don't wait.
+#[derive(Clone, Copy)]
+struct TakeTiming {
+    /// Wait before each reopen attempt.
+    retry: Duration,
+    /// How long after the loss audio must be arriving again before the take
+    /// ends with what it has.
+    give_up: Duration,
+}
+
+const TAKE_TIMING: TakeTiming = TakeTiming {
+    retry: Duration::from_millis(200),
+    give_up: Duration::from_secs(2),
+};
+
+/// The microphone for one take, reopened when its stream is lost. macOS stops
+/// a stream when its device disappears or merely changes sample rate, and
+/// Windows when the default input changes; none of those should cut a
+/// dictation short.
+struct TakeMic {
+    open: OpenMic,
+    timing: TakeTiming,
+    /// `None` while the microphone is lost and `reopening`.
+    stream: Option<MicStream>,
+    reopening: Option<ReopenMic>,
+    /// Set from a loss until audio arrives again.
+    give_up_at: Option<Instant>,
+}
+
+/// What [`TakeMic::poll`] found.
+enum MicPoll {
+    Block(Vec<f32>),
+    /// The microphone is back; blocks from here on are in this format.
+    Reopened { rate: u32, channels: usize },
+    Idle,
+    /// Lost, and not back in time.
+    Gone,
+}
+
+impl TakeMic {
+    /// Opens the microphone and an empty [`Take`] in its format.
+    fn open(open: OpenMic, timing: TakeTiming, rolling: bool) -> Result<(Self, Take)> {
+        let stream = open()?;
+        let take = Take::new(rolling, stream.rate, stream.channels);
+        let mic = Self { open, timing, stream: Some(stream), reopening: None, give_up_at: None };
+        Ok((mic, take))
+    }
+
+    fn poll(&mut self, timeout: Duration) -> MicPoll {
+        if let Some(stream) = self.reopening.as_ref().and_then(|r| r.poll(timeout)) {
+            let format = MicPoll::Reopened { rate: stream.rate, channels: stream.channels };
+            self.reopening = None;
+            self.stream = Some(stream);
+            return format;
+        }
+        // Checked only once nothing has arrived, so a late poll can't give up
+        // on audio that is already waiting.
+        let nothing = match self.give_up_at {
+            Some(at) if Instant::now() >= at => MicPoll::Gone,
+            _ => MicPoll::Idle,
+        };
+        let Some(stream) = &self.stream else {
+            return nothing;
+        };
+        let error = match stream.events.recv_timeout(timeout) {
+            Ok(MicEvent::Block(_, samples)) => {
+                if self.give_up_at.take().is_some() {
+                    eprintln!("[vzt-flow] microphone reconnected; the recording continues");
+                }
+                return MicPoll::Block(samples);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => return nothing,
+            Ok(MicEvent::Lost(error)) => error,
+            Err(mpsc::RecvTimeoutError::Disconnected) => "audio capture disconnected".to_string(),
+        };
+        // A reopened stream that dies before delivering is still the same loss.
+        if self.give_up_at.is_none() {
+            eprintln!("[vzt-flow] microphone lost mid-recording ({error}); reconnecting");
+            self.give_up_at = Some(Instant::now() + self.timing.give_up);
+        }
+        self.stream = None;
+        self.reopening = Some(ReopenMic::start(Arc::clone(&self.open), self.timing.retry));
+        MicPoll::Idle
+    }
+
+    /// Releases the microphone and returns what it had already delivered.
+    fn close(self) -> Vec<f32> {
+        let mut rest = Vec::new();
+        if let Some(MicStream { events, guard, .. }) = self.stream {
+            drop(guard);
+            while let Ok(event) = events.try_recv() {
+                if let MicEvent::Block(_, samples) = event {
+                    rest.extend(samples);
+                }
+            }
+        }
+        rest
+    }
+}
+
+/// The audio of one take. A reopened microphone can have another rate and
+/// channel count, so each stream is converted on its own and the results are
+/// joined at 16 kHz.
+struct Take {
+    rate: u32,
+    channels: usize,
+    /// Rolling mode converts as audio arrives and never retains the input;
+    /// otherwise `raw` holds the current stream's input until it ends.
+    resampler: Option<IncrementalResampler>,
+    raw: Vec<f32>,
+    /// Mono input samples `resampler` has consumed.
+    resampled: usize,
+    /// Converted 16 kHz mono not yet handed on.
+    ready: Vec<f32>,
+    /// Length of the streams that have ended.
+    ended_secs: f64,
+}
+
+impl Take {
+    fn new(rolling: bool, rate: u32, channels: usize) -> Self {
+        Self {
+            rate,
+            channels,
+            resampler: rolling.then(|| IncrementalResampler::new(rate, TARGET_SAMPLE_RATE)),
+            raw: Vec::new(),
+            resampled: 0,
+            ready: Vec::new(),
+            ended_secs: 0.0,
+        }
+    }
+
+    /// Adds interleaved input from the current stream.
+    fn push(&mut self, block: Vec<f32>) {
+        match self.resampler.as_mut() {
+            Some(resampler) => {
+                let mono = downmix_to_mono(&block, self.channels);
+                self.resampled += mono.len();
+                resampler.push(&mono);
+                self.ready.extend(resampler.drain_ready());
+            }
+            None => self.raw.extend(block),
+        }
+    }
+
+    /// Converts whatever is left of the current stream.
+    fn end_stream(&mut self) {
+        let mono_len = match self.resampler.as_mut() {
+            Some(resampler) => {
+                self.ready.extend(resampler.finish());
+                std::mem::take(&mut self.resampled)
+            }
+            None => {
+                let mono = downmix_to_mono(&std::mem::take(&mut self.raw), self.channels);
+                self.ready.extend(resample_linear(&mono, self.rate, TARGET_SAMPLE_RATE));
+                mono.len()
+            }
+        };
+        self.ended_secs += mono_len as f64 / self.rate as f64;
+    }
+
+    /// Continues the take from a stream in another format.
+    fn switch_to(&mut self, rate: u32, channels: usize) {
+        self.end_stream();
+        self.rate = rate;
+        self.channels = channels;
+        if let Some(resampler) = self.resampler.as_mut() {
+            *resampler = IncrementalResampler::new(rate, TARGET_SAMPLE_RATE);
+        }
+    }
+
+    /// The converted audio not yet handed on, and the length of the whole take.
+    fn finish(mut self) -> (Vec<f32>, Duration) {
+        self.end_stream();
+        (self.ready, Duration::from_secs_f64(self.ended_secs))
+    }
+}
+
 /// i16 capture samples as f32 in `[-1, 1]`.
 pub(crate) fn i16_to_f32(data: &[i16]) -> Vec<f32> {
     data.iter().map(|&s| s as f32 / i16::MAX as f32).collect()
@@ -158,50 +475,7 @@ impl AudioRecorder {
     /// stdin, or `max_seconds` elapses (whichever comes first). Returns
     /// mono f32 samples resampled to 16 kHz, plus the recorded duration.
     pub fn record_until_enter(max_seconds: Option<u64>) -> Result<(Vec<f32>, Duration)> {
-        let host = cpal::default_host();
-        let device = host
-            .default_input_device()
-            .context("no default input (microphone) device found")?;
-        let config = capture_config(&device).context("failed to read default input config")?;
-
-        let sample_format = config.sample_format();
-        let stream_config: StreamConfig = config.into();
-        let in_rate = stream_config.sample_rate;
-        let in_channels = stream_config.channels as usize;
-
-        let (tx, rx) = mpsc::channel::<Vec<f32>>();
-        let err_fn = |err: cpal::Error| eprintln!("audio input stream error: {err}");
-
-        let stream = match sample_format {
-            SampleFormat::F32 => device.build_input_stream(
-                stream_config,
-                move |data: &[f32], _| {
-                    let _ = tx.send(data.to_vec());
-                },
-                err_fn,
-                None,
-            ),
-            SampleFormat::I16 => device.build_input_stream(
-                stream_config,
-                move |data: &[i16], _| {
-                    let _ = tx.send(i16_to_f32(data));
-                },
-                err_fn,
-                None,
-            ),
-            SampleFormat::U16 => device.build_input_stream(
-                stream_config,
-                move |data: &[u16], _| {
-                    let _ = tx.send(u16_to_f32(data));
-                },
-                err_fn,
-                None,
-            ),
-            other => anyhow::bail!("unsupported sample format: {other:?}"),
-        }
-        .context("failed to build input stream")?;
-
-        stream.play().context("failed to start input stream")?;
+        let (mut mic, mut take) = TakeMic::open(Arc::new(open_default_mic), TAKE_TIMING, false)?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = stop.clone();
@@ -218,7 +492,6 @@ impl AudioRecorder {
             max_seconds.map(|s| format!(" (auto-stops after {s}s)")).unwrap_or_default());
 
         let started = Instant::now();
-        let mut raw_samples: Vec<f32> = Vec::new();
         loop {
             if stop.load(Ordering::SeqCst) {
                 break;
@@ -228,18 +501,17 @@ impl AudioRecorder {
                     break;
                 }
             }
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(chunk) => raw_samples.extend(chunk),
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            match mic.poll(Duration::from_millis(50)) {
+                MicPoll::Block(block) => take.push(block),
+                MicPoll::Reopened { rate, channels } => take.switch_to(rate, channels),
+                MicPoll::Idle => {}
+                MicPoll::Gone => {
+                    eprintln!("[vzt-flow] microphone disconnected; using what was recorded");
+                    break;
+                }
             }
         }
-        drop(stream);
-
-        // Drain any samples still queued.
-        while let Ok(chunk) = rx.try_recv() {
-            raw_samples.extend(chunk);
-        }
+        take.push(mic.close());
 
         // The stdin-reading thread will only exit once Enter is pressed;
         // if we stopped due to the timeout instead, detach it rather than
@@ -250,11 +522,7 @@ impl AudioRecorder {
             let _ = stdin_thread.join();
         }
 
-        let mono = downmix_to_mono(&raw_samples, in_channels);
-        let resampled = resample_linear(&mono, in_rate, TARGET_SAMPLE_RATE);
-        let duration = Duration::from_secs_f64(mono.len() as f64 / in_rate as f64);
-
-        Ok((resampled, duration))
+        Ok(take.finish())
     }
 }
 
@@ -305,8 +573,8 @@ pub enum AudioReply {
         auto_stopped_silence: bool,
     },
     Cancelled,
-    /// The input device faulted mid-recording (unplugged, format change,
-    /// etc.). `samples` carries what was captured when it's long enough to be
+    /// The input device was lost mid-recording and did not come back within a
+    /// couple of seconds. `samples` carries what was captured when it's long enough to be
     /// worth transcribing (>1s), otherwise it is empty and should be
     /// discarded. Either way the coordinator returns to Idle.
     Disconnected {
@@ -365,6 +633,15 @@ pub fn spawn_audio_worker(
     cmd_rx: mpsc::Receiver<AudioCommand>,
     reply_tx: mpsc::Sender<AudioReply>,
 ) -> std::thread::JoinHandle<()> {
+    spawn_audio_worker_with(Arc::new(open_take_input), TAKE_TIMING, cmd_rx, reply_tx)
+}
+
+fn spawn_audio_worker_with(
+    open: OpenMic,
+    timing: TakeTiming,
+    cmd_rx: mpsc::Receiver<AudioCommand>,
+    reply_tx: mpsc::Sender<AudioReply>,
+) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("vzt-flow-audio-worker".into())
         .spawn(move || {
@@ -372,6 +649,8 @@ pub fn spawn_audio_worker(
                 match cmd {
                     AudioCommand::Start { max_secs, handsfree_silence_secs, rolling } => {
                         if let Err(e) = run_one_recording(
+                            &open,
+                            timing,
                             &cmd_rx,
                             &reply_tx,
                             max_secs,
@@ -398,41 +677,37 @@ pub fn spawn_audio_worker(
         .expect("failed to spawn audio worker thread")
 }
 
+/// The input for a take: the microphone, unless [`TEST_INPUT_WAV_ENV`] is set.
+fn open_take_input() -> Result<MicStream> {
+    let Some(path) = std::env::var_os(TEST_INPUT_WAV_ENV).filter(|v| !v.is_empty()) else {
+        return open_default_mic();
+    };
+    let (samples, _) = load_audio_file_as_f32(std::path::Path::new(&path))?;
+    eprintln!(
+        "[vzt-flow] TEST INPUT: streaming {} ({:.1}s) instead of the microphone",
+        std::path::Path::new(&path).display(),
+        samples.len() as f64 / TARGET_SAMPLE_RATE as f64
+    );
+    let (data_tx, events) = mpsc::channel();
+    spawn_test_input_feeder(samples, data_tx);
+    Ok(MicStream { rate: TARGET_SAMPLE_RATE, channels: 1, events, guard: Box::new(()) })
+}
+
 /// Opens the input stream, accumulates samples until a `Stop`/`Cancel`
-/// command (or the sender disconnects), and replies accordingly. Lives
-/// entirely on the audio worker thread so the cpal `Stream` never has to
-/// cross a thread boundary.
+/// command (or the sender disconnects), and replies accordingly. A microphone
+/// lost on the way is reopened and the same take goes on; see [`TakeMic`].
 fn run_one_recording(
+    open: &OpenMic,
+    timing: TakeTiming,
     cmd_rx: &mpsc::Receiver<AudioCommand>,
     reply_tx: &mpsc::Sender<AudioReply>,
     max_secs: u64,
     handsfree_silence_secs: Option<f64>,
     rolling: bool,
 ) -> Result<()> {
-    let (data_tx, data_rx) = mpsc::channel::<Vec<f32>>();
-
-    // Raised by cpal's error callback (runs on cpal's own thread) when the
-    // input device faults mid-stream — device unplugged, sample-rate change,
-    // etc. The capture loop polls it and treats it as a clean fault stop.
-    let device_lost = Arc::new(AtomicBool::new(false));
-
-    let test_input = std::env::var_os(TEST_INPUT_WAV_ENV).filter(|v| !v.is_empty());
-    let (in_rate, in_channels, stream) = if let Some(path) = test_input {
-        let (samples, _) = load_audio_file_as_f32(std::path::Path::new(&path))?;
-        eprintln!(
-            "[vzt-flow] TEST INPUT: streaming {} ({:.1}s) instead of the microphone",
-            std::path::Path::new(&path).display(),
-            samples.len() as f64 / TARGET_SAMPLE_RATE as f64
-        );
-        spawn_test_input_feeder(samples, data_tx);
-        (TARGET_SAMPLE_RATE, 1usize, None)
-    } else {
-        let (rate, channels, s) = open_input_stream(data_tx, device_lost.clone())?;
-        (rate, channels, Some(s))
-    };
+    let (mut mic, mut take) = TakeMic::open(Arc::clone(open), timing, rolling)?;
     let _ = reply_tx.send(AudioReply::Started);
 
-    let mut raw_samples: Vec<f32> = Vec::new();
     let mut last_level_sent = Instant::now();
     let mut cancelled = false;
     let mut capped = false;
@@ -441,31 +716,16 @@ fn run_one_recording(
 
     let started = Instant::now();
     let max_elapsed = Duration::from_secs(max_secs);
-    let raw_sample_cap = max_raw_samples(max_secs, in_rate, in_channels);
 
     let mut silence_detector = handsfree_silence_secs.map(SilenceDetector::new);
-    let frame_len_samples = (in_rate as usize / 10).max(1) * in_channels; // ~100ms of interleaved samples
     let mut frame_accum: Vec<f32> = Vec::new();
 
-    // Rolling (Feature B): stream settled 16 kHz mono during recording and drop
-    // consumed raw input rather than retaining the whole recording. `total_mono`
-    // counts mono input samples (raw_samples stays empty in this mode) so the
-    // duration readout is still accurate.
-    let mut resampler = rolling.then(|| IncrementalResampler::new(in_rate, TARGET_SAMPLE_RATE));
-    let mut pending_16k: Vec<f32> = Vec::new();
-    let mut total_mono: usize = 0;
-
     'capture: loop {
-        // A device fault reported by cpal's error callback takes priority:
-        // stop cleanly and salvage/discard below.
-        if device_lost.load(Ordering::SeqCst) {
-            disconnected = true;
-            break 'capture;
-        }
-
         // Hard duration cap (and its buffer-length backstop): auto-stop and
         // keep what we captured so a stuck key can't record forever.
-        if started.elapsed() >= max_elapsed || raw_samples.len() >= raw_sample_cap {
+        if started.elapsed() >= max_elapsed
+            || take.raw.len() >= max_raw_samples(max_secs, take.rate, take.channels)
+        {
             capped = true;
             break 'capture;
         }
@@ -473,42 +733,43 @@ fn run_one_recording(
         // Drain whatever audio has arrived, then check for a control
         // command, with a short timeout so level updates stay responsive
         // even during silence.
-        match data_rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(chunk) => {
+        match mic.poll(Duration::from_millis(20)) {
+            MicPoll::Block(block) => {
                 if last_level_sent.elapsed() >= LEVEL_UPDATE_INTERVAL {
-                    let peak = chunk.iter().fold(0.0f32, |m, s| m.max(s.abs())).min(1.0);
+                    let peak = block.iter().fold(0.0f32, |m, s| m.max(s.abs())).min(1.0);
                     let _ = reply_tx.send(AudioReply::Level(peak));
                     last_level_sent = Instant::now();
                 }
                 if let Some(detector) = silence_detector.as_mut() {
-                    frame_accum.extend_from_slice(&chunk);
-                    while frame_accum.len() >= frame_len_samples {
-                        let frame: Vec<f32> = frame_accum.drain(..frame_len_samples).collect();
+                    // ~100ms of interleaved samples
+                    let frame_len = (take.rate as usize / 10).max(1) * take.channels;
+                    frame_accum.extend_from_slice(&block);
+                    while frame_accum.len() >= frame_len {
+                        let frame: Vec<f32> = frame_accum.drain(..frame_len).collect();
                         if detector.push_frame(rms(&frame)) {
                             auto_stopped_silence = true;
                         }
                     }
                 }
-                if let Some(r) = resampler.as_mut() {
-                    // Rolling: resample incrementally, stream settled 16 kHz
-                    // mono, and let the raw chunk drop (never retained).
-                    let mono = downmix_to_mono(&chunk, in_channels);
-                    total_mono += mono.len();
-                    r.push(&mono);
-                    pending_16k.extend(r.drain_ready());
-                    if pending_16k.len() >= ROLLING_EMIT_MIN_SAMPLES {
-                        let batch = std::mem::take(&mut pending_16k);
-                        let _ = reply_tx.send(AudioReply::RollingSamples { samples: batch });
-                    }
-                } else {
-                    raw_samples.extend(chunk);
+                take.push(block);
+                if rolling && take.ready.len() >= ROLLING_EMIT_MIN_SAMPLES {
+                    let samples = std::mem::take(&mut take.ready);
+                    let _ = reply_tx.send(AudioReply::RollingSamples { samples });
                 }
                 if auto_stopped_silence {
                     break 'capture;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break 'capture,
+            MicPoll::Reopened { rate, channels } => {
+                take.switch_to(rate, channels);
+                // A partial frame in the old format means nothing in the new.
+                frame_accum.clear();
+            }
+            MicPoll::Idle => {}
+            MicPoll::Gone => {
+                disconnected = true;
+                break 'capture;
+            }
         }
 
         match cmd_rx.try_recv() {
@@ -523,68 +784,31 @@ fn run_one_recording(
         }
     }
 
-    drop(stream);
-    // Don't drain further after a device fault — the queue may be stale/torn.
-    if !disconnected {
-        while let Ok(chunk) = data_rx.try_recv() {
-            if let Some(r) = resampler.as_mut() {
-                let mono = downmix_to_mono(&chunk, in_channels);
-                total_mono += mono.len();
-                r.push(&mono);
-                pending_16k.extend(r.drain_ready());
-            } else {
-                raw_samples.extend(chunk);
-            }
-        }
-    }
-
+    let rest = mic.close();
     if cancelled {
         let _ = reply_tx.send(AudioReply::Cancelled);
         return Ok(());
     }
+    take.push(rest);
+    let (mut samples, duration) = take.finish();
 
     // Rolling: the coordinator already holds the streamed audio, so terminal
     // replies carry no samples — just flush the final increment and report
     // duration/stop-reason. The full recording is the concatenation of every
     // RollingSamples batch.
-    if let Some(mut r) = resampler.take() {
-        pending_16k.extend(r.finish());
-        if !pending_16k.is_empty() {
-            let batch = std::mem::take(&mut pending_16k);
-            let _ = reply_tx.send(AudioReply::RollingSamples { samples: batch });
+    if rolling {
+        let samples = std::mem::take(&mut samples);
+        if !samples.is_empty() {
+            let _ = reply_tx.send(AudioReply::RollingSamples { samples });
         }
-        let duration = Duration::from_secs_f64(total_mono as f64 / in_rate as f64);
-        if disconnected {
-            let _ = reply_tx.send(AudioReply::Disconnected { samples: Vec::new(), duration });
-            return Ok(());
-        }
-        if auto_stopped_silence {
-            eprintln!(
-                "[vzt-flow] hands-free recording auto-stopped after {:.1}s of trailing silence",
-                duration.as_secs_f64()
-            );
-        }
-        let _ = reply_tx.send(AudioReply::Stopped {
-            samples: Vec::new(),
-            duration,
-            capped,
-            auto_stopped_silence,
-        });
-        return Ok(());
     }
-
-    // Non-rolling (unchanged): the whole recording is transcribed at release.
-    let mono = downmix_to_mono(&raw_samples, in_channels);
-    let duration = Duration::from_secs_f64(mono.len() as f64 / in_rate as f64);
 
     if disconnected {
         // Salvage the take only if it's long enough to be worth transcribing;
         // otherwise hand back an empty buffer so the coordinator discards it.
-        let samples = if duration.as_secs_f64() >= MIN_SALVAGE_SECS {
-            resample_linear(&mono, in_rate, TARGET_SAMPLE_RATE)
-        } else {
-            Vec::new()
-        };
+        if duration.as_secs_f64() < MIN_SALVAGE_SECS {
+            samples.clear();
+        }
         let _ = reply_tx.send(AudioReply::Disconnected { samples, duration });
         return Ok(());
     }
@@ -596,74 +820,8 @@ fn run_one_recording(
         );
     }
 
-    let resampled = resample_linear(&mono, in_rate, TARGET_SAMPLE_RATE);
-    let _ = reply_tx.send(AudioReply::Stopped {
-        samples: resampled,
-        duration,
-        capped,
-        auto_stopped_silence,
-    });
+    let _ = reply_tx.send(AudioReply::Stopped { samples, duration, capped, auto_stopped_silence });
     Ok(())
-}
-
-/// Opens the default input device as a cpal stream feeding `data_tx` with raw
-/// interleaved f32 at the device's native rate. Returns `(sample_rate,
-/// channels, stream)`; the stream is playing on return. `device_lost` is
-/// raised from cpal's error callback on a mid-stream device fault.
-fn open_input_stream(
-    data_tx: mpsc::Sender<Vec<f32>>,
-    device_lost: Arc<AtomicBool>,
-) -> Result<(u32, usize, cpal::Stream)> {
-    let host = cpal::default_host();
-    let device = host
-        .default_input_device()
-        .context("no default input (microphone) device found")?;
-    let config = capture_config(&device).context("failed to read default input config")?;
-
-    let sample_format = config.sample_format();
-    let stream_config: StreamConfig = config.into();
-    let in_rate = stream_config.sample_rate;
-    let in_channels = stream_config.channels as usize;
-
-    let err_flag = device_lost;
-    let err_fn = move |err: cpal::Error| {
-        eprintln!("audio input stream error: {err}");
-        if stream_error_ends_capture(&err) {
-            err_flag.store(true, Ordering::SeqCst);
-        }
-    };
-
-    let stream = match sample_format {
-        SampleFormat::F32 => device.build_input_stream(
-            stream_config,
-            move |data: &[f32], _| {
-                let _ = data_tx.send(data.to_vec());
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::I16 => device.build_input_stream(
-            stream_config,
-            move |data: &[i16], _| {
-                let _ = data_tx.send(i16_to_f32(data));
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::U16 => device.build_input_stream(
-            stream_config,
-            move |data: &[u16], _| {
-                let _ = data_tx.send(u16_to_f32(data));
-            },
-            err_fn,
-            None,
-        ),
-        other => anyhow::bail!("unsupported sample format: {other:?}"),
-    }
-    .context("failed to build input stream")?;
-
-    stream.play().context("failed to start input stream")?;
-    Ok((in_rate, in_channels, stream))
 }
 
 /// Loads an arbitrary audio file (wav directly via `hound`; anything else
@@ -1052,6 +1210,187 @@ mod tests {
 
         let i32_only = [range(2, 8_000, 192_000, SampleFormat::I32)];
         assert!(best_convertible_config(i32_only.into_iter(), 2).is_none());
+    }
+
+    /// What the fake microphone does on one open. Audio is given as interleaved
+    /// samples and delivered in 100ms blocks.
+    enum Open {
+        /// Delivers the audio and stays open.
+        Plays(u32, usize, Vec<f32>),
+        /// Delivers the audio, then reports the device lost.
+        Loses(u32, usize, Vec<f32>),
+        Hangs,
+        Fails,
+        /// Sits in the open call until the sender is dropped, then succeeds.
+        Blocks(mpsc::Receiver<()>),
+    }
+
+    /// The audio worker on a scripted microphone; opens past the script fail.
+    struct FakeWorker {
+        cmd: mpsc::Sender<AudioCommand>,
+        replies: mpsc::Receiver<AudioReply>,
+        /// One message per open call, sent on entry.
+        opening: mpsc::Receiver<()>,
+        /// Cloned into every open stream.
+        device: Arc<()>,
+        /// Audio received so far, streamed and final.
+        audio: Vec<f32>,
+    }
+
+    impl FakeWorker {
+        fn start(rolling: bool, timing: TakeTiming, script: Vec<Open>) -> Self {
+            let (cmd, cmd_rx) = mpsc::channel();
+            let (reply_tx, replies) = mpsc::channel();
+            let (opening_tx, opening) = mpsc::channel();
+            let device = Arc::new(());
+            let script = std::sync::Mutex::new((script.into_iter(), opening_tx));
+            let weak = Arc::downgrade(&device);
+            let open: OpenMic = Arc::new(move || {
+                let device = weak.upgrade();
+                let step = {
+                    let mut script = script.lock().unwrap();
+                    let _ = script.1.send(());
+                    script.0.next().unwrap_or(Open::Fails)
+                };
+                let (tx, events) = mpsc::channel();
+                let (rate, channels, audio, lost) = match step {
+                    Open::Plays(rate, channels, audio) => (rate, channels, audio, false),
+                    Open::Loses(rate, channels, audio) => (rate, channels, audio, true),
+                    Open::Hangs => (48_000, 1, Vec::new(), false),
+                    Open::Fails => anyhow::bail!("no device"),
+                    Open::Blocks(until) => {
+                        let _ = until.recv();
+                        (48_000, 1, Vec::new(), false)
+                    }
+                };
+                for block in audio.chunks(rate as usize / 10 * channels) {
+                    tx.send(MicEvent::Block(Instant::now(), block.to_vec())).unwrap();
+                }
+                if lost {
+                    tx.send(MicEvent::Lost("Device sample rate changed".into())).unwrap();
+                }
+                Ok(MicStream { rate, channels, events, guard: Box::new((device, tx)) })
+            });
+            spawn_audio_worker_with(open, timing, cmd_rx, reply_tx);
+            cmd.send(AudioCommand::Start { max_secs: 60, handsfree_silence_secs: None, rolling })
+                .unwrap();
+            Self { cmd, replies, opening, device, audio: Vec::new() }
+        }
+
+        /// The next reply that isn't streamed audio, which is collected.
+        fn reply(&mut self) -> AudioReply {
+            loop {
+                match self.replies.recv_timeout(Duration::from_secs(10)).expect("no reply") {
+                    AudioReply::RollingSamples { samples } => self.audio.extend(samples),
+                    other => return other,
+                }
+            }
+        }
+
+        /// How the take ended, and its length.
+        fn end(&mut self) -> (&'static str, Duration) {
+            loop {
+                return match self.reply() {
+                    AudioReply::Started | AudioReply::Level(_) => continue,
+                    AudioReply::Stopped { samples, duration, capped: false, .. } => {
+                        self.audio.extend(samples);
+                        ("stopped", duration)
+                    }
+                    AudioReply::Disconnected { samples, duration } => {
+                        self.audio.extend(samples);
+                        ("disconnected", duration)
+                    }
+                    AudioReply::Cancelled => ("cancelled", Duration::ZERO),
+                    _ => ("unexpected", Duration::ZERO),
+                };
+            }
+        }
+
+        fn open_streams(&self) -> usize {
+            Arc::strong_count(&self.device) - 1
+        }
+    }
+
+    #[test]
+    fn a_lost_mic_is_reopened_within_the_same_take() {
+        for rolling in [false, true] {
+            let timing = TakeTiming {
+                // Over LEVEL_UPDATE_INTERVAL, so the reopened stream's first
+                // block is sure to send a Level this test can wait for.
+                retry: Duration::from_millis(70),
+                give_up: Duration::from_secs(10),
+            };
+            let mut worker = FakeWorker::start(rolling, timing, vec![
+                Open::Loses(48_000, 1, vec![0.25; 48_000]),
+                Open::Fails,
+                Open::Plays(16_000, 2, [0.6, 0.4].repeat(16_000)),
+            ]);
+            while !matches!(worker.reply(), AudioReply::Level(peak) if peak > 0.5) {}
+            worker.cmd.send(AudioCommand::Stop).unwrap();
+
+            assert_eq!(worker.end(), ("stopped", Duration::from_secs(2)), "rolling: {rolling}");
+            assert_eq!(worker.open_streams(), 0);
+            // One second at 16 kHz from each microphone, in order.
+            assert_eq!(worker.audio.len(), 32_000, "rolling: {rolling}");
+            let (before, after) = worker.audio.split_at(16_000);
+            assert!(before.iter().all(|s| (s - 0.25).abs() < 1e-4));
+            assert!(after.iter().all(|s| (s - 0.5).abs() < 1e-4));
+        }
+    }
+
+    #[test]
+    fn a_mic_that_does_not_come_back_ends_the_take_with_what_it_has() {
+        let timing =
+            TakeTiming { retry: Duration::from_millis(1), give_up: Duration::from_millis(40) };
+        for rolling in [false, true] {
+            // Never opens again, or opens but delivers nothing.
+            for next in [Open::Fails, Open::Hangs] {
+                let first = Open::Loses(48_000, 1, vec![0.25; 72_000]);
+                let mut worker = FakeWorker::start(rolling, timing, vec![first, next]);
+                assert_eq!(worker.end(), ("disconnected", Duration::from_millis(1_500)));
+                assert_eq!(worker.audio.len(), 24_000, "rolling: {rolling}");
+                assert_eq!(worker.open_streams(), 0);
+            }
+        }
+        // Too short to be worth transcribing.
+        let blip = Open::Loses(48_000, 1, vec![0.25; 24_000]);
+        let mut worker = FakeWorker::start(false, timing, vec![blip]);
+        assert_eq!(worker.end(), ("disconnected", Duration::from_millis(500)));
+        assert!(worker.audio.is_empty());
+    }
+
+    #[test]
+    fn stop_and_cancel_do_not_wait_for_a_reopen() {
+        let timing = TakeTiming { retry: Duration::from_millis(1), give_up: Duration::from_secs(60) };
+        for (command, end, kept) in [
+            (AudioCommand::Cancel, ("cancelled", Duration::ZERO), 0),
+            (AudioCommand::Stop, ("stopped", Duration::from_secs(1)), 16_000),
+        ] {
+            let (unblock, blocked) = mpsc::channel();
+            let first = Open::Loses(48_000, 1, vec![0.25; 48_000]);
+            let mut worker = FakeWorker::start(false, timing, vec![first, Open::Blocks(blocked)]);
+            for _ in 0..2 {
+                worker.opening.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            worker.cmd.send(command).unwrap();
+
+            // Answered while the open is still stuck, so it didn't wait for it.
+            assert_eq!(worker.end(), end);
+            assert_eq!(worker.audio.len(), kept);
+            assert_eq!(worker.open_streams(), 1, "the reopen is still in its open call");
+
+            // The worker is idle again and says so.
+            worker.cmd.send(AudioCommand::Cancel).unwrap();
+            assert!(matches!(worker.reply(), AudioReply::NotRecording));
+
+            // The device comes up after all, with nobody left to use it.
+            drop(unblock);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while worker.open_streams() > 0 {
+                assert!(Instant::now() < deadline, "the late stream was left open");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 
     /// A cancel that arrives when the worker is not capturing must still be
