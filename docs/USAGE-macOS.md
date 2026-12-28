@@ -543,10 +543,10 @@ Real seed entries:
 NextPlay, Anthropic, Claude, Stripe, Expo, Postgres, Next.js, Whisper — see
 `crates/flow-core/src/dictionary.rs::seed_dictionary`).
 
-Matching is word-boundary-aware, case-insensitive, and fuzzy (Levenshtein
-distance budget of `len/4` per word, minimum 1) — but only for terms **4+
-characters**; shorter terms (like `VZT`) require an exact match so they don't
-fuzzy-fire on unrelated short words. Add your own entries by hand-editing the
+Matching is word-boundary-aware and case-insensitive. Hints match exactly, so
+list each mishearing you see. A term's own words also match when one letter is
+off, but only words of **8+ letters**: ordinary words sit too close to shorter
+names ("who" and `Whop`, "stride" and `Stripe`). Add your own entries by hand-editing the
 JSON file (no in-app editor yet); restart the app (or the next standalone CLI
 invocation) to pick up changes.
 
@@ -789,10 +789,9 @@ on:**
 
 **A term keeps coming out wrong (e.g. "Superbase" instead of "Supabase"):**
 - Add it to `~/.config/vzt-flow/dictionary.json`: `{"term": "Supabase",
-  "hints": ["superbase", "super base"]}`. Terms under 4 characters need an
-  exact-match hint (fuzzy correction is disabled for them to avoid false
-  positives); longer terms get fuzzy (edit-distance) matching for free even
-  with no hints, which also fixes casing-only mistakes.
+  "hints": ["superbase", "super base"]}`. Hints match exactly, so add
+  each wrong spelling you see. Names of 8+ letters also forgive a one-letter
+  slip without a hint, and every term fixes casing-only mistakes.
 - `clean`/`polish` mode also receives the full dictionary term list as a
   spelling hint in the LLM's system prompt, so once a term is in the
   dictionary it's less likely to get "corrected" back to a mishearing during
