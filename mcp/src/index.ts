@@ -9,7 +9,13 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 
 import { callDaemon, isDaemonAlive } from "./daemon.js";
-import { extractTranscript, runFlowCli } from "./flow-cli.js";
+import {
+  extractTranscript,
+  mediaDurationSec,
+  parseFlowJson,
+  runFlowCli,
+  transcribeTimeoutMs,
+} from "./flow-cli.js";
 import { formatHistory, readHistoryFile } from "./history.js";
 import { listMeetingFiles, meetingsDir, readMeetingTranscript } from "./meeting.js";
 
@@ -76,16 +82,44 @@ server.registerTool(
   {
     title: "Transcribe audio file",
     description:
-      "Transcribe an existing audio file (wav, or anything ffmpeg can read) through VZT Flow's dictionary " +
-      "correction pass and return the text.",
+      "Transcribe an existing audio or video file (wav, or anything ffmpeg can read) through VZT Flow's " +
+      "dictionary correction pass. Returns plain text by default, or word-level timings with format='json' " +
+      "— use json when the caller needs to cut, caption, or align against the transcript.",
     inputSchema: {
-      path: z.string().describe("Absolute path to the audio file."),
+      path: z.string().describe("Absolute path to the audio or video file."),
+      format: z
+        .enum(["text", "json"])
+        .default("text")
+        .describe(
+          "text = the transcript as a string. json = {text, raw, duration_s, segments[], words[]} with " +
+            "per-word start/end in absolute seconds.",
+        ),
     },
   },
-  async ({ path: filePath }) => {
+  async ({ path: filePath, format }) => {
+    // Timeouts scale with the file's own length. A flat cap was the binding
+    // constraint here: the Rust daemon already sizes its timeout to
+    // `audio_duration + 60s`, so the 60s client cap killed any real file from
+    // this side, after doing all of the work.
+    const timeout = transcribeTimeoutMs(await mediaDurationSec(filePath));
+
+    // JSON deliberately bypasses the daemon. The daemon's wire protocol
+    // (flow_core::ipc::Response) carries no timing fields at all, and adding
+    // them means rebuilding and reinstalling the Tauri desktop app. The CLI is
+    // standalone, already emits exactly this shape, and a per-call model load
+    // is noise next to transcribing a file of any length.
+    if (format === "json") {
+      try {
+        const stdout = await runFlowCli(["transcribe", "--json", filePath], timeout);
+        return { content: [{ type: "text", text: JSON.stringify(parseFlowJson(stdout)) }] };
+      } catch (e) {
+        return { content: [{ type: "text", text: NO_DAEMON_NO_CLI((e as Error).message) }], isError: true };
+      }
+    }
+
     if (await isDaemonAlive()) {
       try {
-        const resp = await callDaemon({ cmd: "transcribe", path: filePath }, 60_000);
+        const resp = await callDaemon({ cmd: "transcribe", path: filePath }, timeout);
         if (!resp.ok) {
           return { content: [{ type: "text", text: `vzt-flow error: ${resp.error ?? "unknown"}` }], isError: true };
         }
@@ -96,7 +130,7 @@ server.registerTool(
     }
 
     try {
-      const stdout = await runFlowCli(["transcribe", filePath], 120_000);
+      const stdout = await runFlowCli(["transcribe", filePath], timeout);
       return { content: [{ type: "text", text: extractTranscript(stdout) }] };
     } catch (e) {
       return { content: [{ type: "text", text: NO_DAEMON_NO_CLI((e as Error).message) }], isError: true };

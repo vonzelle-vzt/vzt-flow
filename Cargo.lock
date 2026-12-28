@@ -1553,6 +1553,8 @@ dependencies = [
  "ctrlc",
  "flow-core",
  "hound",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

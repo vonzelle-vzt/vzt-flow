@@ -220,7 +220,7 @@ mod tests {
     struct Stub;
     impl Transcriber for Stub {
         fn transcribe(&mut self, _s: &[f32]) -> anyhow::Result<Transcript> {
-            Ok(Transcript { text: "ok".into(), segments: None, asr_time: Default::default() })
+            Ok(Transcript { text: "ok".into(), segments: None, words: None, asr_time: Default::default() })
         }
     }
 

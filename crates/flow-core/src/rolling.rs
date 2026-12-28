@@ -718,7 +718,7 @@ impl Worker {
                         String::new()
                     }
                 };
-                Transcript { text, segments: None, asr_time: Duration::ZERO }
+                Transcript { text, segments: None, words: None, asr_time: Duration::ZERO }
             })
             .collect();
         (chunking::assemble(&self.plans, &transcripts, SAMPLE_RATE).text, failed)
@@ -1023,7 +1023,7 @@ mod tests {
                 };
                 calls2.lock().unwrap().push(samples.len());
                 let ok = |t: &str| {
-                    Ok(Transcript { text: t.to_string(), segments: None, asr_time: FAKE_ASR_TIME })
+                    Ok(Transcript { text: t.to_string(), segments: None, words: None, asr_time: FAKE_ASR_TIME })
                 };
                 match script(n, &samples) {
                     Answer::Text(t) => {

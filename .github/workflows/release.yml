@@ -12,7 +12,7 @@ jobs:
   macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
@@ -332,7 +332,7 @@ jobs:
       ORT_PREFER_DYNAMIC_LINK: "1"
       ONNXRUNTIME_VERSION: "1.22.0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-apple-darwin
@@ -684,13 +684,31 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
+      # ort-sys 2.0.0-rc.12's build script finds the target dir by walking a
+      # fixed three levels up from OUT_DIR, then links the onnxruntime DLLs
+      # into <that>, <that>/examples and <that>/deps and unwraps each result.
+      # Rust 1.101 (2026-12-22) nests build-script output one level deeper
+      # (target/release/build/ort-sys/<hash>/out, was .../ort-sys-<hash>/out),
+      # so "three levels up" is now target/release/build, whose examples/ and
+      # deps/ never exist: every Windows build on 1.101 died with "The system
+      # cannot find the path specified" (ort-sys build/dynamic_link.rs:42).
+      # Creating the two directories it wrongly expects lets the script finish.
+      # The DLL it links is DirectML.dll, which Windows ships in System32 and
+      # which we have never bundled, so where the link lands does not matter.
+      # Remove this once ort-sys computes the path from the real layout.
+      - name: Create the dirs ort-sys expects under Rust 1.101's build layout
+        shell: bash
+        run: |
+          mkdir -p target/release/build/examples target/release/build/deps \
+                   target/x86_64-pc-windows-msvc/release/build/examples \
+                   target/x86_64-pc-windows-msvc/release/build/deps
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -793,7 +811,7 @@ jobs:
     runs-on: windows-11-arm
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-pc-windows-msvc
@@ -845,7 +863,7 @@ jobs:
     # prebuilt one ort-sys downloads needs glibc 2.38 and cannot link here.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-gnu
@@ -1065,7 +1083,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
         with:
           path: dl
