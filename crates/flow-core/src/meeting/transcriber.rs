@@ -319,6 +319,16 @@ impl StreamingChunker {
         }
     }
 
+    /// Starts this chunker's clock at `offset_secs` instead of zero, as if
+    /// that much silence had already been consumed. Offsets are counted in
+    /// samples since creation, so the fresh chunker a reopened source needs
+    /// would otherwise stamp its chunks from the start of the meeting again.
+    pub fn starting_at(mut self, offset_secs: f64) -> Self {
+        self.elapsed_samples = (offset_secs.max(0.0) * self.sample_rate as f64).round() as u64;
+        self.chunk_start_offset = self.elapsed_samples as f32 / self.sample_rate as f32;
+        self
+    }
+
     /// Overrides this chunker's trailing-silence hold, clamped to
     /// `0.3..=3.0` seconds. Lets a per-source policy (e.g. a chattier
     /// microphone vs. a system-audio feed with cross-talk) diverge from the

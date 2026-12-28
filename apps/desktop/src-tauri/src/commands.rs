@@ -92,8 +92,9 @@ pub fn open_input_monitoring_settings() {
 }
 
 /// Triggers the native Input Monitoring permission prompt (first run only;
-/// macOS won't re-prompt afterwards). Mirrors how `probe_microphone` doubles
-/// as the mic-prompt trigger. Returns whether access is granted.
+/// macOS won't re-prompt afterwards). The microphone has no counterpart:
+/// `probe_microphone` can't raise its prompt, the first recording does.
+/// Returns whether access is granted.
 #[tauri::command]
 pub fn request_input_monitoring() -> bool {
     permissions::request_input_monitoring()

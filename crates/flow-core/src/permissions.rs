@@ -51,8 +51,8 @@ mod macos {
         /// `enum`s (ABI `int` → `c_int`).
         fn IOHIDCheckAccess(request: c_int) -> c_int;
         /// `bool IOHIDRequestAccess(IOHIDRequestType)` — prompts the user the
-        /// first time (like `probe_microphone` triggering the mic prompt);
-        /// afterwards it just returns the current grant without re-prompting.
+        /// first time; afterwards it just returns the current grant without
+        /// re-prompting.
         fn IOHIDRequestAccess(request: c_int) -> bool;
     }
 
@@ -164,10 +164,11 @@ pub fn open_input_monitoring_settings() {
     }
 }
 
-/// Best-effort check that the microphone is reachable: opens a cpal input
-/// stream briefly and tears it down. macOS surfaces the mic permission
-/// prompt (and subsequent grant/deny) the first time an app actually opens
-/// a capture stream, so this doubles as the trigger for that OS prompt.
+/// Best-effort check that the microphone is reachable: reads the default input
+/// device's config through cpal without opening a stream. It does not report
+/// the mic permission itself, and since cpal 0.18 it no longer touches an input
+/// audio unit, so don't count on it to raise the macOS permission prompt; that
+/// comes with the first recording.
 pub fn probe_microphone() -> bool {
     crate::audio::default_input_device_info().is_ok()
 }

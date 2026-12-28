@@ -323,7 +323,9 @@ async function loadHistory() {
 historyFilter.addEventListener("input", renderHistory);
 
 btnMic.addEventListener("click", async () => {
-  await invoke("get_permission_status"); // probe_microphone happens inside
+  // Re-checks only. This can't raise the microphone prompt; macOS shows that
+  // when the first recording opens the mic.
+  await invoke("get_permission_status");
   await refreshPermissions();
 });
 
