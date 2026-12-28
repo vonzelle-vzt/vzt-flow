@@ -124,24 +124,19 @@ fn best_convertible_config(
 /// Whether an error from cpal's stream error callback means the capture is over.
 ///
 /// That callback used to carry only faults, so any call meant a lost device.
-/// Since 0.18 it also carries notices about a stream that keeps running (an
-/// ALSA overrun cpal has already recovered from, for one), and those must not
-/// cut a recording short.
+/// Since 0.18 it also carries notices about a stream that keeps running, and
+/// those must not cut a recording short: an overrun, a refused real-time
+/// priority, or `DeviceChanged`, which means the backend has already moved the
+/// stream to the new default input (PipeWire does this).
+///
+/// WASAPI cannot move a stream. There a change of default input arrives as
+/// `StreamInvalidated`, or `DeviceNotAvailable` if no input is left, and both
+/// end the capture. cpal before 0.18.2 wrongly reported it as `DeviceChanged`.
 pub(crate) fn stream_error_ends_capture(err: &cpal::Error) -> bool {
-    error_kind_ends_capture(err.kind(), || {
-        cpal::default_host().default_input_device().is_some()
-    })
-}
-
-fn error_kind_ends_capture(kind: ErrorKind, input_remains: impl FnOnce() -> bool) -> bool {
-    match kind {
-        ErrorKind::Xrun | ErrorKind::RealtimeDenied => false,
-        // WASAPI: the default input changed and Windows moved the stream to
-        // the new one. Also sent when the microphone went away with nothing to
-        // move to, which is still a lost device.
-        ErrorKind::DeviceChanged => !input_remains(),
-        _ => true,
-    }
+    !matches!(
+        err.kind(),
+        ErrorKind::Xrun | ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged
+    )
 }
 
 /// i16 capture samples as f32 in `[-1, 1]`.
@@ -1016,22 +1011,20 @@ mod tests {
 
     #[test]
     fn only_real_faults_end_a_capture() {
-        let ends = |kind, input_remains| error_kind_ends_capture(kind, || input_remains);
+        let ends = |kind: ErrorKind| stream_error_ends_capture(&kind.into());
         for kind in [
             ErrorKind::DeviceNotAvailable,
+            // A new sample rate on macOS, a new default input on Windows.
             ErrorKind::StreamInvalidated,
             ErrorKind::PermissionDenied,
             ErrorKind::BackendError,
             ErrorKind::Other,
         ] {
-            assert!(ends(kind, true), "{kind:?} must end the recording");
+            assert!(ends(kind), "{kind:?} must end the capture");
         }
-        // The stream is still running after these.
-        assert!(!ends(ErrorKind::Xrun, true));
-        assert!(!ends(ErrorKind::RealtimeDenied, true));
-        // Rerouted to another microphone vs. the only microphone unplugged.
-        assert!(!ends(ErrorKind::DeviceChanged, true));
-        assert!(ends(ErrorKind::DeviceChanged, false));
+        for kind in [ErrorKind::Xrun, ErrorKind::RealtimeDenied, ErrorKind::DeviceChanged] {
+            assert!(!ends(kind), "the stream is still running after {kind:?}");
+        }
     }
 
     #[test]
