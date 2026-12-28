@@ -81,51 +81,48 @@ pub fn save(entries: &[DictionaryTerm]) -> Result<()> {
     Ok(())
 }
 
-/// Minimum canonical-term length a fuzzy (edit-distance) match may fire on.
-/// Below this, only an exact (case-insensitive) match replaces — otherwise
-/// short terms like "VZT" would fuzzy-match all sorts of unrelated words.
-const MIN_FUZZY_TERM_LEN: usize = 4;
+/// Minimum length of a term's word for a one-letter misspelling of it to match.
+///
+/// Ordinary words crowd around shorter names: at one letter's distance "who"
+/// is "Whop", "stride" is "Stripe" and "resent" is "Resend". Replayed over
+/// 1,205 real dictations, the looser rule this replaces (four letters, a
+/// budget of `len / 4`, hints included) rewrote 53 phrases, about 4 of them
+/// correctly. A shorter name's mishearings belong in its hints.
+const MIN_FUZZY_WORD_LEN: usize = 8;
 
-/// Edit-distance budget for a candidate phrase of `len` characters.
-fn distance_threshold(len: usize) -> usize {
-    (len / 4).max(1)
+/// One way of saying a dictionary term.
+struct Candidate<'a> {
+    /// Lowercased words to look for.
+    words: Vec<String>,
+    /// What replaces them.
+    canonical: &'a str,
+    /// Whether a one-letter misspelling counts. Never for a hint: it is
+    /// already a mishearing, and a near miss of one is usually a different
+    /// word ("try" is one letter from "tory", a hint for "Tauri").
+    fuzzy: bool,
 }
 
 /// Applies dictionary corrections to `text`, replacing recognized
 /// mishearings/hints with their canonical spelling. Word-boundary aware and
-/// case-insensitive; never fires on terms shorter than
-/// [`MIN_FUZZY_TERM_LEN`] unless the match is exact.
+/// case-insensitive. Hints, and words of a term shorter than
+/// [`MIN_FUZZY_WORD_LEN`], must match exactly.
 pub fn correct(text: &str, dictionary: &[DictionaryTerm]) -> String {
     if dictionary.is_empty() || text.trim().is_empty() {
         return text.to_string();
     }
 
-    // Each candidate is (lowercased phrase words, canonical replacement).
-    // Built as owned Strings up front so nothing borrows from a temporary.
-    let mut candidates: Vec<(Vec<String>, &str)> = Vec::new();
+    let lower_words = |s: &str| -> Vec<String> { s.to_lowercase().split_whitespace().map(str::to_string).collect() };
+    let mut candidates: Vec<Candidate> = Vec::new();
     for entry in dictionary {
-        let words: Vec<String> = entry
-            .term
-            .to_lowercase()
-            .split_whitespace()
-            .map(|w| w.to_string())
-            .collect();
-        if !words.is_empty() {
-            candidates.push((words, entry.term.as_str()));
-        }
+        let canonical = entry.term.as_str();
+        candidates.push(Candidate { words: lower_words(canonical), canonical, fuzzy: true });
         for hint in &entry.hints {
-            let words: Vec<String> = hint
-                .to_lowercase()
-                .split_whitespace()
-                .map(|w| w.to_string())
-                .collect();
-            if !words.is_empty() {
-                candidates.push((words, entry.term.as_str()));
-            }
+            candidates.push(Candidate { words: lower_words(hint), canonical, fuzzy: false });
         }
     }
+    candidates.retain(|c| !c.words.is_empty());
 
-    let max_words = candidates.iter().map(|(w, _)| w.len()).max().unwrap_or(1);
+    let max_words = candidates.iter().map(|c| c.words.len()).max().unwrap_or(1);
 
     // Tokenize into words + the separator text that followed each one, so
     // the corrected text can be reassembled exactly.
@@ -137,14 +134,11 @@ pub fn correct(text: &str, dictionary: &[DictionaryTerm]) -> String {
         'window: for window in (1..=max_words.min(tokens.len() - i)).rev() {
             let phrase: Vec<String> =
                 tokens[i..i + window].iter().map(|t| t.word.to_lowercase()).collect();
-            for (cand_words, canonical) in &candidates {
-                if cand_words.len() != window {
+            for candidate in &candidates {
+                if !words_match(&phrase, candidate) {
                     continue;
                 }
-                if !words_match(&phrase, cand_words) {
-                    continue;
-                }
-                out.push_str(canonical);
+                out.push_str(candidate.canonical);
                 // Preserve the trailing separator of the last consumed token.
                 out.push_str(&tokens[i + window - 1].sep);
                 i += window;
@@ -161,26 +155,17 @@ pub fn correct(text: &str, dictionary: &[DictionaryTerm]) -> String {
     out
 }
 
-/// Compares a spoken phrase to a candidate phrase **word by word** (never as
-/// one joined string) so an edit "budget" on one word can't leak across a
-/// word boundary and change how many words match — e.g. without this,
-/// "vzt now" vs. the two-word candidate "vzt flow" would pass at a
-/// whole-phrase edit distance of 2, even though "now" and "flow" aren't a
-/// sane fuzzy match on their own.
-fn words_match(phrase_words: &[String], candidate_words: &[String]) -> bool {
-    if phrase_words.len() != candidate_words.len() {
-        return false;
-    }
-    phrase_words.iter().zip(candidate_words.iter()).all(|(p, c)| {
-        if p == c {
-            return true;
-        }
-        if c.chars().count() < MIN_FUZZY_TERM_LEN {
-            return false; // exact match only for short words
-        }
-        let threshold = distance_threshold(c.chars().count());
-        strsim::levenshtein(p, c) <= threshold
-    })
+/// Compares a spoken phrase to a candidate **word by word** (never as one
+/// joined string), so one word's misspelling allowance can't leak across a
+/// word boundary into its neighbour.
+fn words_match(phrase_words: &[String], candidate: &Candidate) -> bool {
+    phrase_words.len() == candidate.words.len()
+        && phrase_words.iter().zip(&candidate.words).all(|(p, c)| {
+            p == c
+                || (candidate.fuzzy
+                    && c.chars().count() >= MIN_FUZZY_WORD_LEN
+                    && strsim::levenshtein(p, c) <= 1)
+        })
 }
 
 struct Token {
@@ -254,7 +239,7 @@ mod tests {
 
     #[test]
     fn does_not_corrupt_wrap() {
-        // "wrap" must never be mistaken for "Whop" (edit distance 2 > threshold 1).
+        // "wrap" must never be mistaken for "Whop".
         assert_eq!(correct("please wrap this up", &dict()), "please wrap this up");
     }
 
@@ -269,6 +254,36 @@ mod tests {
         // "VZT" (3 chars) must not fuzzy-fire on nearby short words.
         assert_eq!(correct("the vet clinic called", &dict()), "the vet clinic called");
         assert_eq!(correct("ping vzt now", &dict()), "ping VZT now");
+    }
+
+    #[test]
+    fn ordinary_words_are_never_turned_into_product_names() {
+        for text in [
+            "try again and tell me who called",
+            "whom did the shop hire",
+            "a short story about a strip of land",
+            "take it in your stride",
+            "she resent the form",
+            "good posture and two posters",
+            "the claw clawed at a verse he versed",
+            "what is the next plan",
+        ] {
+            assert_eq!(correct(text, &dict()), text);
+        }
+    }
+
+    #[test]
+    fn a_one_letter_misspelling_of_a_long_term_is_still_corrected() {
+        assert_eq!(correct("open supabas now", &dict()), "open Supabase now");
+        assert_eq!(correct("ask antropic about it", &dict()), "ask Anthropic about it");
+        assert_eq!(correct("write it in typescrip", &dict()), "write it in TypeScript");
+    }
+
+    #[test]
+    fn hints_still_match_exactly() {
+        assert_eq!(correct("the tory app", &dict()), "the Tauri app");
+        assert_eq!(correct("ask clawd", &dict()), "ask Claude");
+        assert_eq!(correct("the next play site", &dict()), "the NextPlay site");
     }
 
     #[test]

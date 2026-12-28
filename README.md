@@ -247,9 +247,9 @@ to `[default]`.
 ### Personal dictionary + voice snippets
 
 The dictionary (`dictionary.json`) fixes ASR mishearings before cleanup or
-code-mode ever see the transcript — fuzzy (edit-distance) matching for terms
-4+ characters (`superbase`/`super base` → `Supabase`), exact-match only for
-shorter terms so they don't misfire. Snippets (`snippets.json`) expand a
+code-mode ever see the transcript: each term lists the mishearings it replaces
+(`superbase`/`super base` → `Supabase`), and names of 8+ letters also forgive
+a one-letter slip. Snippets (`snippets.json`) expand a
 trigger phrase into fixed text when it's the *entire* dictation — say "my
 email" or "insert my email" to fire the seeded `vonzelle@vzttechconsulting.com`
 expansion, or add your own.
