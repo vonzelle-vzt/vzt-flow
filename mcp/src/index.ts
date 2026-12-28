@@ -18,8 +18,9 @@ import {
 } from "./flow-cli.js";
 import { formatHistory, readHistoryFile } from "./history.js";
 import { listMeetingFiles, meetingsDir, readMeetingTranscript } from "./meeting.js";
+import { packageVersion } from "./version.js";
 
-const server = new McpServer({ name: "vzt-flow", version: "0.1.0" });
+const server = new McpServer({ name: "vzt-flow", version: packageVersion() });
 
 /**
  * Seconds a `listen` waits past its recording cap for the pipeline to finish.

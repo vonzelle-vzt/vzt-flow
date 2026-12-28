@@ -440,18 +440,18 @@ If you'd rather read the script before piping it into a shell — a reasonable
 instinct — it's [`scripts/install.sh`](scripts/install.sh), and it is linted and
 executed against a clean macOS and Linux runner on every change.
 
-Four environment variables change what it does:
+Four environment variables change what it does. Set them on `bash`, after the pipe — put before `curl`, they never reach the installer:
 
 | Variable | Default | Effect |
 |---|---|---|
 | `INSTALL_MODELS` | `asr` | `none` skips model downloads; `asr` fetches Parakeet (456 MB); `all` adds the Qwen3 cleanup model (~1.1 GB) |
-| `INSTALL_YES` | `0` | `1` overwrites an existing install without asking. **Required when a script or agent runs the installer** — otherwise the overwrite prompt blocks forever on a non-interactive stdin |
+| `INSTALL_YES` | `0` | `1` overwrites an existing install without asking. **Required when a script or agent runs the installer** — otherwise the installer stops with an error, because there is no terminal to ask on |
 | `NO_LAUNCH` | `0` | `1` installs without launching the app |
 | `NO_APP` | `0` | `1` installs **only** the CLI, MCP server and models, leaving `/Applications` alone. Use this alongside a Homebrew cask install |
 
 ```bash
 # everything, including the optional cleanup LLM, no prompts
-INSTALL_YES=1 INSTALL_MODELS=all curl -fsSL https://raw.githubusercontent.com/vonzelle-vzt/vzt-flow/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/vonzelle-vzt/vzt-flow/main/scripts/install.sh | INSTALL_YES=1 INSTALL_MODELS=all bash
 ```
 
 ### macOS: Homebrew
@@ -481,7 +481,7 @@ For the CLI and MCP server alongside a cask install, run the installer with
 `NO_APP=1`:
 
 ```bash
-NO_APP=1 curl -fsSL https://raw.githubusercontent.com/vonzelle-vzt/vzt-flow/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/vonzelle-vzt/vzt-flow/main/scripts/install.sh | NO_APP=1 bash
 ```
 
 That flag matters. Without it the installer **replaces** `/Applications/VZT
@@ -502,7 +502,7 @@ Grab the `.dmg` (macOS), `.msi`/`-setup.exe` (Windows), or `.deb`/`.AppImage`
 Since v0.3.1 the `.dmg` is Developer ID signed and notarized, so it opens on a
 double-click even though a browser download quarantines it — see
 [Gatekeeper](#gatekeeper-and-code-signing). You get the app only; add the CLI
-and MCP server with `NO_APP=1 curl … | bash` as above.
+and MCP server with `curl … | NO_APP=1 bash` as above.
 
 ### Build from source
 

@@ -1062,18 +1062,17 @@ mod tests {
     fn a_model_load_in_progress_is_not_mistaken_for_a_wedge() {
         // The engine answers only after a 1.8s "cold load" — three times the
         // 600ms no-progress window. While the loading flag is up the worker
-        // must keep waiting and deliver the whole take, not a partial.
+        // must keep waiting and deliver the whole take, not a partial, and
+        // the window must restart when the flag drops at 1.7s. One thread
+        // does both steps: with two, a busy machine could delay the answer
+        // past the window and fail the test.
         let loading = Arc::new(AtomicBool::new(true));
         let l2 = loading.clone();
-        // The flag drops at 1.7s and the answer lands at 1.8s, so the 600ms
-        // window that starts when the flag drops has ~500ms of slack. At
-        // 1.5s it had ~300ms, and the test failed once on a busy CI runner
-        // (v0.3.8 macOS build) when the answering thread overslept.
-        thread::spawn(move || {
+        let (engine, _) = fake_engine(move |_, _| {
             thread::sleep(Duration::from_millis(1700));
             l2.store(false, Ordering::Relaxed);
+            Answer::After(Duration::from_millis(100), "all of it")
         });
-        let (engine, _) = fake_engine(|_, _| Answer::After(Duration::from_millis(1800), "all of it"));
         let mut cfg = quick_cfg();
         cfg.model_loading = Some(loading);
         let (out_tx, out) = mpsc::channel();
