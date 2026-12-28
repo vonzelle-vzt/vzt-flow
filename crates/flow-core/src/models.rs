@@ -508,7 +508,12 @@ fn sha256_of_file(path: &Path) -> Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(to_hex(&hasher.finalize()))
+}
+
+/// Lowercase hex, two chars per byte: the form the pinned checksums use.
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -639,13 +644,20 @@ mod tests {
     }
 
     #[test]
+    fn sha256_of_file_is_lowercase_hex() {
+        let path = tmp("sha-abc");
+        fs::write(&path, b"abc").unwrap();
+        assert_eq!(
+            sha256_of_file(&path).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
     fn valid_body_promotes_and_clears_partial() {
         let body = b"hello parakeet world".to_vec();
-        let sha = {
-            let mut h = Sha256::new();
-            h.update(&body);
-            format!("{:x}", h.finalize())
-        };
+        let sha = to_hex(&Sha256::digest(&body));
         let b = body.clone();
         let srv = spawn_server(move |_| ok_reply(b.clone()));
 
@@ -705,11 +717,7 @@ mod tests {
     #[test]
     fn resume_appends_and_sends_range_header() {
         let full: Vec<u8> = (0..200u32).map(|i| (i % 251) as u8).collect();
-        let sha = {
-            let mut h = Sha256::new();
-            h.update(&full);
-            format!("{:x}", h.finalize())
-        };
+        let sha = to_hex(&Sha256::digest(&full));
         let dest = tmp("resume");
         let partial = partial_path(&dest);
         // Pre-seed the partial with the first 50 bytes.
