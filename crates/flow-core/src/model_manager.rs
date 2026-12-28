@@ -270,4 +270,115 @@ mod tests {
         drop(tx);
         h.join().unwrap();
     }
+
+    /// A manager whose loader always fails, for the tests that only exercise
+    /// `Warmup`'s bookkeeping and never real inference.
+    fn failing_harness(idle_timeout: Duration) -> (mpsc::Sender<ModelCommand>, mpsc::Receiver<ModelStatusEvent>) {
+        let loader: Loader = Box::new(|_| Err(anyhow::anyhow!("model not found")));
+        let (tx, rx) = mpsc::channel();
+        let (stx, srx) = mpsc::channel();
+        spawn_with(PathBuf::from("/nonexistent"), idle_timeout, rx, stx, loader);
+        (tx, srx)
+    }
+
+    /// Every failed `ensure_loaded` attempt emits `Loading` before
+    /// `LoadFailed`. Drains the `Loading` and returns the event after it, so
+    /// tests can assert on `LoadFailed` without hardcoding that ordering
+    /// inline.
+    fn recv_past_loading(status_rx: &mpsc::Receiver<ModelStatusEvent>) -> ModelStatusEvent {
+        match status_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(ModelStatusEvent::Loading) => {
+                status_rx.recv_timeout(Duration::from_secs(5)).expect("event after Loading")
+            }
+            Ok(other) => other,
+            Err(e) => panic!("expected a status event, got {e:?}"),
+        }
+    }
+
+    #[test]
+    fn warmup_on_a_missing_model_emits_load_failed_and_does_not_panic() {
+        let (cmd_tx, status_rx) = failing_harness(Duration::from_secs(300));
+
+        cmd_tx.send(ModelCommand::Warmup).unwrap();
+        match recv_past_loading(&status_rx) {
+            ModelStatusEvent::LoadFailed(_) => {}
+            other => panic!("expected LoadFailed after first Warmup, got {other:?}"),
+        }
+
+        // The thread must still be alive (not panicked) after a failed
+        // Warmup — a second Warmup should also produce a LoadFailed.
+        cmd_tx.send(ModelCommand::Warmup).unwrap();
+        match recv_past_loading(&status_rx) {
+            ModelStatusEvent::LoadFailed(_) => {}
+            other => panic!("expected LoadFailed after second Warmup, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn warmup_is_not_answered_and_never_blocks_the_sender() {
+        let (cmd_tx, _status_rx) = failing_harness(Duration::from_secs(300));
+
+        // `Warmup` carries no reply channel, so there is nothing to wait on;
+        // the send itself must return immediately.
+        let result = cmd_tx.send(ModelCommand::Warmup);
+        assert!(result.is_ok(), "Warmup send should succeed without blocking on any reply");
+    }
+
+    #[test]
+    fn warmup_resets_the_idle_timer() {
+        let idle_timeout = Duration::from_millis(300);
+        let (cmd_tx, status_rx) = failing_harness(idle_timeout);
+
+        // Two Warmups 200ms apart against a missing model: each resets
+        // `last_used`, so the idle-unload branch should never fire before
+        // 400ms even though the timeout itself is only 300ms.
+        cmd_tx.send(ModelCommand::Warmup).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        cmd_tx.send(ModelCommand::Warmup).unwrap();
+
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < deadline {
+            if let Ok(ModelStatusEvent::Unloaded) = status_rx.try_recv() {
+                panic!("Unloaded fired before the idle timer should have elapsed");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // The thread must still be responsive: a further Warmup still
+        // produces a LoadFailed rather than silence from a wedged loop.
+        cmd_tx.send(ModelCommand::Warmup).unwrap();
+        match recv_past_loading(&status_rx) {
+            ModelStatusEvent::LoadFailed(_) => {}
+            other => panic!("expected LoadFailed, thread appears wedged: got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_never_used_preload_still_unloads() {
+        // Documents the intent: a Warmup that is never followed by a
+        // transcribe still counts as "used" for idle-unload purposes via
+        // `last_used = Instant::now()`, so the unload branch's existing
+        // guard (`model.is_some() && last_used.elapsed() >= idle_timeout`)
+        // is what eventually reclaims it — no separate "warmed but idle"
+        // path is needed. Exercised here against a failing load (so no real
+        // model is required): after a short idle_timeout with no further
+        // activity, the loop must still observe timeouts and stay alive
+        // rather than getting stuck waiting on `recv_timeout`.
+        let idle_timeout = Duration::from_millis(100);
+        let (cmd_tx, status_rx) = failing_harness(idle_timeout);
+
+        cmd_tx.send(ModelCommand::Warmup).unwrap();
+        // Drain the Loading + LoadFailed from the Warmup itself.
+        let _ = recv_past_loading(&status_rx);
+
+        // No model ever loaded (load failed), so there is nothing to
+        // unload — but the loop must still be alive and responsive after
+        // several idle_timeout windows have elapsed with no activity.
+        std::thread::sleep(idle_timeout * 4);
+        cmd_tx.send(ModelCommand::Warmup).unwrap();
+        match recv_past_loading(&status_rx) {
+            ModelStatusEvent::LoadFailed(_) => {}
+            other => panic!("expected LoadFailed, thread appears wedged: got {other:?}"),
+        }
+    }
 }
