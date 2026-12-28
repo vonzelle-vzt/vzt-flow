@@ -509,7 +509,16 @@ OLD_CDHASH=""
 OLD_DEVID=0
 if [ -d "$DEST_APP" ]; then
   if [ "$INSTALL_YES" != "1" ]; then
-    read -r -p "‘${DEST_APP}’ already exists — overwrite? [y/N] " reply
+    # Ask the terminal, not stdin: under `curl ... | bash` stdin is this script,
+    # so a plain `read` takes the next line of code as the answer and aborts.
+    reply=""
+    if { exec 3</dev/tty; } 2>/dev/null; then
+      printf '%s' "‘${DEST_APP}’ already exists — overwrite? [y/N] " >&2
+      read -r reply <&3 || reply=""
+      exec 3<&-
+    else
+      die "‘${DEST_APP}’ already exists and there is no terminal to ask on — re-run with INSTALL_YES=1 set for bash (curl ... | INSTALL_YES=1 bash)"
+    fi
     case "$reply" in
       [yY]|[yY][eE][sS]) ;;
       *) die "install aborted — existing app left in place" ;;
