@@ -199,9 +199,42 @@ mod llama_impl {
     use llama_cpp_2::llama_backend::LlamaBackend;
     use llama_cpp_2::llama_batch::LlamaBatch;
     use llama_cpp_2::model::params::LlamaModelParams;
-    use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaChatTemplate, LlamaModel};
+    use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
     use llama_cpp_2::sampling::LlamaSampler;
     use std::num::NonZeroU32;
+    use std::sync::atomic::{AtomicBool as LogFlag, Ordering as LogOrdering};
+
+    /// Keeps llama.cpp's warnings and errors on stderr (the app's log file)
+    /// and drops the rest: 0.1.161 writes ~210 KB of debug lines per
+    /// generation. Not `void_logs()`, because some failures are *only* logged:
+    /// a missing GPU silently falls back to CPU, and an `Err` from `decode`
+    /// does not carry its cause.
+    fn quiet_logs() {
+        unsafe extern "C" fn log(
+            level: llama_cpp_sys_2::ggml_log_level,
+            text: *const std::os::raw::c_char,
+            _user: *mut std::os::raw::c_void,
+        ) {
+            // CONT continues the previous line, so it shares that line's fate.
+            static SHOWN: LogFlag = LogFlag::new(false);
+            let show = if level == llama_cpp_sys_2::GGML_LOG_LEVEL_CONT {
+                SHOWN.load(LogOrdering::Relaxed)
+            } else {
+                let s = level == llama_cpp_sys_2::GGML_LOG_LEVEL_WARN
+                    || level == llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR;
+                SHOWN.store(s, LogOrdering::Relaxed);
+                s
+            };
+            if show && !text.is_null() {
+                use std::io::Write;
+                // Not `eprint!`, which panics if stderr is closed: unwinding
+                // into C++ would abort the app.
+                let line = unsafe { std::ffi::CStr::from_ptr(text) };
+                let _ = std::io::stderr().write_all(line.to_bytes());
+            }
+        }
+        unsafe { llama_cpp_sys_2::llama_log_set(Some(log), std::ptr::null_mut()) };
+    }
 
     // Bound each native decode and allow cancellation between prefill batches.
     // Preserve the previous native logical batch size for short prompts.
@@ -225,6 +258,7 @@ mod llama_impl {
             }
             let started = Instant::now();
             let backend = LlamaBackend::init().context("failed to init llama.cpp backend")?;
+            quiet_logs();
             // Offload every layer to Metal; llama.cpp caps this at the
             // model's actual layer count, so a large number just means
             // "as much as fits".
@@ -272,10 +306,11 @@ mod llama_impl {
                 .new_context(&self.backend, ctx_params)
                 .context("failed to create llama context")?;
 
-            let tokens = self
-                .model
-                .str_to_token(&prompt, AddBos::Always)
-                .context("failed to tokenize prompt")?;
+            // `add_special = true, parse_special = true`: BOS if the model is
+            // configured for one, and the chat template's `<|im_start|>`-style
+            // markers tokenized as control tokens rather than plain text.
+            let vocab = self.model.vocab();
+            let tokens = vocab.tokenize(prompt.as_bytes(), true, true);
             if tokens.is_empty() {
                 return Ok((String::new(), false));
             }
@@ -342,14 +377,15 @@ mod llama_impl {
                 }
                 let token = sampler.sample(&llama_ctx, batch.n_tokens() - 1);
                 sampler.accept(token);
-                if self.model.is_eog_token(token) {
+                if vocab.is_eog(token) {
                     break;
                 }
-                let piece = self
-                    .model
-                    .token_to_piece(token, &mut decoder, true, None)
-                    .context("failed to decode token")?;
-                output.push_str(&piece);
+                let bytes = vocab.token_to_piece(token, true, None);
+                // llama.cpp reports an unknown token type as a zero-length
+                // piece; fail the generation (raw fallback) rather than
+                // silently decode on past it.
+                anyhow::ensure!(!bytes.is_empty(), "failed to decode token {token}: unknown token type");
+                push_piece(&mut decoder, &bytes, &mut output);
 
                 batch.clear();
                 batch.add(token, n_cur, &[0], true)?;
@@ -559,6 +595,17 @@ pub fn is_glossary_echo(out: &str, terms: &[String]) -> bool {
         .filter(|t| contains_term(&lower, &t.to_lowercase()))
         .count();
     matched >= MIN_ECHOED_TERMS && matched * 10 >= terms.len() * ECHO_TERM_RATIO_TENTHS
+}
+
+/// Appends one token's bytes to `out`. A character can span several tokens (an
+/// emoji usually does): `decoder` holds the incomplete bytes until the rest
+/// arrive. The reservation must allow for those held bytes, because
+/// `decode_to_string` writes only into spare capacity and silently drops a
+/// character that does not fit.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn push_piece(decoder: &mut encoding_rs::Decoder, bytes: &[u8], out: &mut String) {
+    out.reserve(decoder.max_utf8_buffer_length(bytes.len()).unwrap_or(bytes.len() * 3 + 16));
+    let _ = decoder.decode_to_string(bytes, out, false);
 }
 
 /// Inputs at or below this many words are never length-guarded: a short
@@ -1300,6 +1347,27 @@ fn longest_shared_run(a: &[String], b: &[String]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_character_split_across_tokens_is_kept() {
+        // Every way of cutting the text into two or into single bytes, since
+        // the model's vocabulary decides where a character splits.
+        let text = "launch 🎉 and café";
+        let bytes = text.as_bytes();
+        for cut in 0..=bytes.len() {
+            let mut decoder = encoding_rs::UTF_8.new_decoder();
+            let mut out = String::new();
+            push_piece(&mut decoder, &bytes[..cut], &mut out);
+            push_piece(&mut decoder, &bytes[cut..], &mut out);
+            assert_eq!(out, text, "cut at byte {cut}");
+        }
+        let mut decoder = encoding_rs::UTF_8.new_decoder();
+        let mut out = String::new();
+        for b in bytes {
+            push_piece(&mut decoder, std::slice::from_ref(b), &mut out);
+        }
+        assert_eq!(out, text);
+    }
 
     #[test]
     fn raw_mode_is_a_pure_passthrough() {
