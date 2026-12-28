@@ -319,6 +319,7 @@ Click the mic icon in the menu bar:
 | `Status: <idle/recording/…> · model <unloaded/loading…/loaded>` | Read-only status line |
 | Start/Stop dictation | Manual hands-free toggle — same effect as tapping the hotkey |
 | Copy last transcript | Puts the most recent dictation back on the clipboard |
+| Recover last recording | Enabled after a dictation came back incomplete or empty: its audio was saved to `~/.config/vzt-flow/recovery/last.wav` (one recording, kept on this Mac, replaced by the next one). Re-transcribes it in ≤35s chunks and puts the text on the clipboard |
 | Start/Stop meeting transcription (● recording) | Toggle a live meeting transcription (Zoom/Meet/Teams or any call). Stopping generates the summary and notifies "Transcript ready" |
 | Open meetings folder | Reveals `~/Documents/vzt-flow/meetings/` in Finder |
 | Meeting auto-detect ▸ Ask/Auto/Off | How VZT Flow reacts to a detected call (see below) |
@@ -579,6 +580,7 @@ Persisted at `~/.config/vzt-flow/config.toml`. Every field, with its default
 | `hotkey_label` | `"Right Option"` | Human-readable label shown in Settings |
 | `hold_threshold_ms` | `300` | Minimum hold duration (ms) before a press counts as "hold" rather than a tap that toggles hands-free |
 | `idle_unload_secs` | `300` | Seconds of transcriber/cleanup-model inactivity before it's unloaded from memory |
+| `preload_models_at_launch` | `false` | Load the speech model at app launch instead of waiting for the first recording, moving model load off the first dictation path when preload finishes in time. First-inference overhead can still vary with clip length. Costs ~2GB RSS while loaded (vs. a ~30-40MB idle baseline); still idle-unloads on `idle_unload_secs` if never used. **Applies at launch only — changing it requires an app restart.** |
 | `max_hold_secs` | `600` | Hard cap (seconds) on a single hold-to-talk recording (10min, for long-form dictation) |
 | `max_handsfree_secs` | `600` | Hard cap (seconds) on a single hands-free recording |
 | `launch_at_login` | `false` | Mirrors `tauri-plugin-autostart` state |
@@ -794,17 +796,24 @@ on:**
 
 #### Checking logs
 
-- The desktop app is normally launched via Finder/Dock/menu bar with no
-  visible console. Launch it from a terminal instead to see its stderr
-  output live:
-  ```bash
-  /Applications/VZT\ Flow.app/Contents/MacOS/vzt-flow-desktop
-  # or, for a source build:
-  ./target/release/bundle/macos/VZT\ Flow.app/Contents/MacOS/vzt-flow-desktop
+- The desktop app writes its diagnostics to
+  `~/Library/Logs/VZT Flow/vzt-flow.log` however it was launched (rotated to
+  `vzt-flow.log.1` at launch once it passes 5 MB; `flow doctor` prints the
+  path). Every dictation leaves one line there, whatever happened to it:
   ```
-  This surfaces model load times, hotkey monitor status, daemon socket bind
-  status, cleanup fallback reasons, and every `[vzt-flow] ...` diagnostic
-  line the app prints.
+  [vzt-flow] 2026-09-29 14:02:11 dictation outcome=partial duration=70.1s chunks=3 failed_chunks=1 peak=0.412 speech=58.3s chars=812 audio_saved=true
+  ```
+  `outcome` is `pasted`, `partial`, `empty`, `clipboard`, `returned` (daemon
+  `listen`), `cancelled`, `failed` or `recovered`. The same file has model
+  load times, hotkey monitor status, daemon socket bind status, cleanup
+  fallback reasons and every other `[vzt-flow] ...` line.
+- To watch it live instead, launch from a terminal with
+  `VZT_FLOW_LOG_STDERR=1`, which keeps stderr on the terminal:
+  ```bash
+  VZT_FLOW_LOG_STDERR=1 /Applications/VZT\ Flow.app/Contents/MacOS/vzt-flow-desktop
+  # or, for a source build:
+  VZT_FLOW_LOG_STDERR=1 ./target/release/bundle/macos/VZT\ Flow.app/Contents/MacOS/vzt-flow-desktop
+  ```
 
 **Daemon socket looks stale / `flow status` says "not running" even though
 the app is open:**
@@ -817,3 +826,8 @@ the app is open:**
   stale, check the app's console output for `daemon control socket failed to
   start` (usually means another instance is already bound to it — quit any
   duplicate instances and relaunch).
+
+Meeting notes, Desktop PDFs, local interview coaching, and the measured accuracy
+limits are covered in [Meeting mode](MEETINGS.md). In Settings, Interview mode
+edits `~/.config/vzt-flow/interview.md`; Meetings controls the notepad, PDF
+destination, and whether coaching starts enabled.

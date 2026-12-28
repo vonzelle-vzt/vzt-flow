@@ -79,7 +79,40 @@ pub trait CleanupProvider: Send + Sync {
     /// `cancel` is checked cooperatively (once per generated token) so a
     /// caller can abort a long-running generation from another thread by
     /// setting it — see the module docs on the timeout model.
+    ///
+    /// Contract: a non-empty result is always *complete* text — never a
+    /// generation truncated by `cancel` — so a caller may use a non-empty
+    /// result even when it arrives after the deadline (segmented cleanup
+    /// returns the segments it finished plus the rest raw). Empty means "no
+    /// usable output, fall back to raw".
     fn clean(&self, raw: &str, mode: Mode, ctx: &CleanupContext, cancel: &AtomicBool) -> Result<String>;
+
+    /// Free-form generation on the same resident model, for the callers that
+    /// aren't dictation cleanup — the meeting summary and the interview
+    /// coach, both of which reach it through `crate::llm`. `system` and
+    /// `user` are the entire prompt (nothing is built for you the way
+    /// [`build_system_prompt`] builds `clean`'s), and `max_new_tokens` is an
+    /// explicit budget rather than one sized from the input: a ~90-token
+    /// coaching tip must not be budgeted as though it were a full cleanup
+    /// pass, however long the transcript behind it is.
+    ///
+    /// `cancel` is checked cooperatively, as in [`Self::clean`] — but unlike
+    /// `clean`, a cancelled call may return truncated text, so a caller that
+    /// set `cancel` must discard the result.
+    ///
+    /// Defaults to `Ok(String::new())` — the established "no usable output"
+    /// contract — so every existing implementor ([`PassthroughProvider`] and
+    /// the test providers) is unaffected, and a provider that simply can't do
+    /// free-form generation degrades rather than failing.
+    fn generate_raw(
+        &self,
+        _system: &str,
+        _user: &str,
+        _max_new_tokens: i32,
+        _cancel: &AtomicBool,
+    ) -> Result<String> {
+        Ok(String::new())
+    }
 }
 
 /// Always returns the input unchanged. Used when no model is loaded (or
@@ -147,6 +180,18 @@ fn max_new_tokens_for(input_char_len: usize, prompt_tokens: u32, context_size: u
         .min((context_size - prompt_tokens) as i32)
 }
 
+/// Clamps an explicitly-requested token budget to both the ceiling and the
+/// remaining context space. Unlike [`max_new_tokens_for`], this does NOT
+/// floor at [`MIN_NEW_TOKENS`] — a caller that requests 90 tokens (e.g. a
+/// coaching tip) means 90, not 300. Factored out of `generate` so it's
+/// unit-testable on every platform.
+fn explicit_new_tokens(requested: i32, prompt_tokens: u32) -> i32 {
+    requested
+        .min(MAX_NEW_TOKENS_CEILING)
+        .min((CONTEXT_SIZE - prompt_tokens) as i32)
+        .max(1)
+}
+
 #[cfg(target_os = "macos")]
 mod llama_impl {
     use super::*;
@@ -157,6 +202,11 @@ mod llama_impl {
     use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaChatTemplate, LlamaModel};
     use llama_cpp_2::sampling::LlamaSampler;
     use std::num::NonZeroU32;
+
+    // Bound each native decode and allow cancellation between prefill batches.
+    // Preserve the previous native logical batch size for short prompts.
+    // The backend still uses its smaller physical micro-batches internally.
+    const PROMPT_BATCH_TOKENS: usize = 2048;
 
     pub struct LlamaCleanupProvider {
         model: LlamaModel,
@@ -187,12 +237,23 @@ mod llama_impl {
             Ok(Self { model, backend, chat_template, load_time: started.elapsed() })
         }
 
+        /// `max_new_tokens`: `None` sizes the output budget from
+        /// `input_char_len` via [`max_new_tokens_for`] — the dictation path,
+        /// floored at [`MIN_NEW_TOKENS`] so a short dictation is never cut
+        /// short. `Some(n)` takes `n` as the caller's own budget, clamped
+        /// only to the context room actually left after the prompt and
+        /// deliberately **not** floored: a caller that asks for 90 tokens
+        /// (a coaching tip) means 90, not 300.
+        ///
+        /// Returns the generation and whether it stopped because `cancel`
+        /// was set (i.e. the text is truncated).
         fn generate(
             &self,
             prompt_messages: &[(&str, String)],
             input_char_len: usize,
+            max_new_tokens: Option<i32>,
             cancel: &AtomicBool,
-        ) -> Result<String> {
+        ) -> Result<(String, bool)> {
             let messages: Vec<LlamaChatMessage> = prompt_messages
                 .iter()
                 .map(|(role, content)| LlamaChatMessage::new(role.to_string(), content.clone()))
@@ -203,7 +264,9 @@ mod llama_impl {
                 .apply_chat_template(&self.chat_template, &messages, true)
                 .context("failed to apply chat template")?;
 
-            let ctx_params = LlamaContextParams::default().with_n_ctx(NonZeroU32::new(CONTEXT_SIZE));
+            let ctx_params = LlamaContextParams::default()
+                .with_n_ctx(NonZeroU32::new(CONTEXT_SIZE))
+                .with_n_batch(PROMPT_BATCH_TOKENS as u32);
             let mut llama_ctx = self
                 .model
                 .new_context(&self.backend, ctx_params)
@@ -214,7 +277,7 @@ mod llama_impl {
                 .str_to_token(&prompt, AddBos::Always)
                 .context("failed to tokenize prompt")?;
             if tokens.is_empty() {
-                return Ok(String::new());
+                return Ok((String::new(), false));
             }
 
             // If the prompt alone doesn't leave a safe budget for output,
@@ -228,26 +291,45 @@ mod llama_impl {
                     "[vzt-flow] cleanup: prompt is {prompt_tokens} tokens (context budget {CONTEXT_SIZE}); \
                      skipping cleanup and pasting the raw transcript rather than truncating it"
                 );
-                return Ok(String::new());
+                return Ok((String::new(), false));
             }
 
             // Size the output-token budget from the input length so long
             // dictations aren't cut off at the old flat 300-token limit;
             // still clamped to the remaining context room so it can never
-            // overrun what's actually left after the prompt.
-            let max_new_tokens = max_new_tokens_for(input_char_len, prompt_tokens, CONTEXT_SIZE);
+            // overrun what's actually left after the prompt. An explicit
+            // budget from the caller skips the sizing (and the floor) but
+            // still applies the ceiling — `prompt_fits_context` above
+            // guarantees the subtraction leaves at least MIN_NEW_TOKENS, so
+            // the `.max(1)` is belt-and-braces rather than load-bearing.
+            let max_new_tokens = match max_new_tokens {
+                None => max_new_tokens_for(input_char_len, prompt_tokens, CONTEXT_SIZE),
+                Some(n) => explicit_new_tokens(n, prompt_tokens),
+            };
 
-            let mut batch = LlamaBatch::new(tokens.len().max(512), 1);
+            let mut batch = LlamaBatch::new(PROMPT_BATCH_TOKENS, 1);
             let last_index = tokens.len() - 1;
-            for (i, token) in tokens.iter().enumerate() {
-                batch.add(*token, i as i32, &[0], i == last_index)?;
+            // Allocating a larger LlamaBatch does not enlarge the context's
+            // n_batch. Sending the whole merge prompt could abort in native
+            // code before Rust could return an error. Decode bounded slices,
+            // preserving absolute positions and requesting only final logits.
+            for (chunk_index, chunk) in tokens.chunks(PROMPT_BATCH_TOKENS).enumerate() {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok((String::new(), true));
+                }
+                batch.clear();
+                for (i, token) in chunk.iter().enumerate() {
+                    let position = chunk_index * PROMPT_BATCH_TOKENS + i;
+                    batch.add(*token, position as i32, &[0], position == last_index)?;
+                }
+                llama_ctx.decode(&mut batch).context("prompt prefill decode failed")?;
             }
-            llama_ctx.decode(&mut batch).context("initial prompt decode failed")?;
 
             let mut sampler = LlamaSampler::chain_simple([LlamaSampler::dist(1234), LlamaSampler::greedy()]);
-            let mut n_cur = batch.n_tokens();
+            let mut n_cur = tokens.len() as i32;
             let mut decoder = encoding_rs::UTF_8.new_decoder();
             let mut output = String::new();
+            let mut cancelled = false;
 
             for _ in 0..max_new_tokens {
                 // Checked once per token (not mid-decode — llama.cpp gives
@@ -255,6 +337,7 @@ mod llama_impl {
                 // a timeout from the caller stops us within one token's
                 // worth of work instead of running to max_new_tokens.
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    cancelled = true;
                     break;
                 }
                 let token = sampler.sample(&llama_ctx, batch.n_tokens() - 1);
@@ -274,7 +357,7 @@ mod llama_impl {
                 llama_ctx.decode(&mut batch).context("decode step failed")?;
             }
 
-            Ok(strip_think_block(&output))
+            Ok((strip_think_block(&output), cancelled))
         }
 
         /// Summarizes a meeting transcript into `## Summary` + `## Action
@@ -287,7 +370,25 @@ mod llama_impl {
             let system = build_summary_prompt();
             // Same Qwen3 `/no_think` suppression rationale as `clean`.
             let user = format!("{transcript} /no_think");
-            self.generate(&[("system", system), ("user", user)], transcript.chars().count(), cancel)
+            self.generate(&[("system", system), ("user", user)], transcript.chars().count(), None, cancel)
+                .map(|(text, _)| text)
+        }
+
+        /// One cleanup generation for `text` (a whole short dictation, or one
+        /// segment of a long one), through [`accept_generation`].
+        fn clean_once(&self, text: &str, mode: Mode, ctx: &CleanupContext, cancel: &AtomicBool) -> Result<String> {
+            let system = build_system_prompt(mode, ctx);
+            // Qwen3's chat template enables its <think>...</think>
+            // reasoning mode by default; left on, the model spends the
+            // entire token budget reasoning out loud and never reaches the
+            // actual corrected text within the deadline. `/no_think` is
+            // Qwen3's own documented per-turn switch to suppress it — far
+            // cheaper than trying to parse past a (possibly truncated)
+            // thinking block.
+            let user = format!("{text} /no_think");
+            let (out, cancelled) =
+                self.generate(&[("system", system), ("user", user)], text.chars().count(), None, cancel)?;
+            Ok(accept_generation(text, out, &ctx.dictionary_terms, cancelled))
         }
     }
 
@@ -313,35 +414,35 @@ mod llama_impl {
             if mode == Mode::Raw {
                 return Ok(raw.to_string());
             }
-            let system = build_system_prompt(mode, ctx);
-            // Qwen3's chat template enables its <think>...</think>
-            // reasoning mode by default; left on, the model spends the
-            // entire token budget reasoning out loud and never reaches the
-            // actual corrected text within the deadline. `/no_think` is
-            // Qwen3's own documented per-turn switch to suppress it — far
-            // cheaper than trying to parse past a (possibly truncated)
-            // thinking block.
-            let user = format!("{raw} /no_think");
-            let out = self.generate(&[("system", system), ("user", user)], raw.chars().count(), cancel)?;
+            // Every generation — the whole input, or each segment of a long
+            // one — passes `accept_generation`: the glossary-echo guard (the
+            // empty-input check above is not enough; the model also recites
+            // the glossary for healthy input with little to correct — 13 of
+            // 699 real dictations), the output-length guard, and the
+            // deadline-truncation check. All return `Ok(String::new())` on
+            // rejection, the contract every caller already treats as "no
+            // usable output → raw", so no call site changes.
+            Ok(clean_in_segments(raw, mode, cancel, |text| self.clean_once(text, mode, ctx, cancel)))
+        }
 
-            // The empty-input guard above is not enough: the model also
-            // recites the glossary for perfectly healthy input that simply
-            // has little to correct ("Merge.", an already-clean imperative).
-            // Measured on this machine's own history: 13 of 699 dictations
-            // (1.9%), and the speaker's words were lost outright each time.
-            // Same `Ok(String::new())` contract as the empty-input guard —
-            // every caller treats empty output as "no usable output" and
-            // falls back to the raw transcript, so one check here covers the
-            // desktop coordinator, the daemon/MCP path and `clean-test`
-            // without touching a single call site.
-            if is_glossary_echo(&out, &ctx.dictionary_terms) {
-                eprintln!(
-                    "[vzt-flow] cleanup: model echoed the dictionary instead of correcting the \
-                     transcript; discarding it and pasting the raw text"
-                );
-                return Ok(String::new());
-            }
-            Ok(out)
+        /// Free-form generation on the same context/sampler/cancel machinery
+        /// as `clean`, with the caller's own token budget. No dictionary
+        /// block and no `/no_think` are added here — the caller owns the
+        /// whole prompt, and the meeting/coaching prompts append their own.
+        fn generate_raw(
+            &self,
+            system: &str,
+            user: &str,
+            max_new_tokens: i32,
+            cancel: &AtomicBool,
+        ) -> Result<String> {
+            self.generate(
+                &[("system", system.to_string()), ("user", user.to_string())],
+                user.chars().count(),
+                Some(max_new_tokens),
+                cancel,
+            )
+            .map(|(text, _)| text)
         }
     }
 }
@@ -460,6 +561,180 @@ pub fn is_glossary_echo(out: &str, terms: &[String]) -> bool {
     matched >= MIN_ECHOED_TERMS && matched * 10 >= terms.len() * ECHO_TERM_RATIO_TENTHS
 }
 
+/// Inputs at or below this many words are never length-guarded: a short
+/// dictation's filler removal can legitimately halve it ("um, so, yes" → "Yes").
+pub const LENGTH_GUARD_MIN_WORDS: usize = 40;
+/// A cleanup keeping fewer than this fraction of a long input's words dropped
+/// content (summarized, truncated, or answered instead of corrected).
+pub const LENGTH_GUARD_MIN_RATIO: f64 = 0.75;
+/// ...and one exceeding this fraction added content.
+pub const LENGTH_GUARD_MAX_RATIO: f64 = 1.40;
+
+/// Whether `output` is implausibly shorter or longer than `input` for a
+/// correction pass. Cleanup only removes fillers and fixes grammar; a 1.7B
+/// model occasionally summarizes instead — measured in this machine's history:
+/// a 51-word dictation came back as the 9-word "TX3 / Create the design / Give
+/// me three more designs" (ratio 0.18), and a 61-word one lost a third of its
+/// sentences (0.62). Pure and platform-independent so it is unit-testable and
+/// reusable by the replay harness.
+pub fn output_length_out_of_bounds(input: &str, output: &str) -> bool {
+    let n_in = input.split_whitespace().count();
+    if n_in <= LENGTH_GUARD_MIN_WORDS {
+        return false;
+    }
+    let ratio = output.split_whitespace().count() as f64 / n_in as f64;
+    !(LENGTH_GUARD_MIN_RATIO..=LENGTH_GUARD_MAX_RATIO).contains(&ratio)
+}
+
+/// Inputs longer than this are cleaned in sentence-aligned segments.
+pub const SEGMENT_ABOVE_WORDS: usize = 120;
+/// A segment is closed once it reaches this many words...
+const SEGMENT_MIN_WORDS: usize = 80;
+/// ...and never grows past this many (an unpunctuated run-on is hard-split).
+const SEGMENT_MAX_WORDS: usize = 120;
+/// A final remainder shorter than this joins the previous segment.
+const SEGMENT_MIN_TAIL_WORDS: usize = 30;
+
+fn ends_sentence(word: &str) -> bool {
+    word.trim_end_matches(['"', '\'', ')', ']', '”', '’'])
+        .ends_with(['.', '!', '?'])
+}
+
+/// Splits a long transcript into segments of whole sentences, ~80–120 words
+/// each, so every LLM call sees a span a 1.7B model reliably corrects in full
+/// rather than one long input it is tempted to summarize. Input at or under
+/// [`SEGMENT_ABOVE_WORDS`] comes back as one segment, unchanged. Words are
+/// never added, dropped or reordered (whitespace is normalized to single
+/// spaces).
+pub fn split_into_segments(text: &str) -> Vec<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() <= SEGMENT_ABOVE_WORDS {
+        return vec![text.to_string()];
+    }
+    // Sentences, with any over-long one hard-split into ≤MAX pieces.
+    let mut pieces: Vec<&[&str]> = Vec::new();
+    let mut start = 0;
+    for (i, w) in words.iter().enumerate() {
+        if ends_sentence(w) || i + 1 == words.len() {
+            pieces.extend(words[start..=i].chunks(SEGMENT_MAX_WORDS));
+            start = i + 1;
+        }
+    }
+    let mut segments: Vec<Vec<&str>> = Vec::new();
+    let mut cur: Vec<&str> = Vec::new();
+    for p in pieces {
+        if !cur.is_empty() && cur.len() + p.len() > SEGMENT_MAX_WORDS {
+            segments.push(std::mem::take(&mut cur));
+        }
+        cur.extend_from_slice(p);
+        if cur.len() >= SEGMENT_MIN_WORDS {
+            segments.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        match segments.last_mut() {
+            Some(last) if cur.len() < SEGMENT_MIN_TAIL_WORDS => last.extend(cur),
+            _ => segments.push(cur),
+        }
+    }
+    segments.into_iter().map(|s| s.join(" ")).collect()
+}
+
+/// The acceptance checks every generation passes through before it may
+/// replace the speaker's words. Returns the text to use, or an empty string —
+/// the shared "no usable output → fall back to raw" contract (gotcha l), so
+/// every caller (desktop, daemon/MCP, `clean-test`) is covered with no
+/// call-site changes.
+///
+/// `cancelled`: generation stopped because the deadline set the cancel flag,
+/// so `out` is whatever was decoded so far — a sentence cut off mid-way.
+/// Never accept it. (Before segmented cleanup the manager discarded every
+/// post-deadline result anyway; now it keeps complete ones, so `clean()` must
+/// never hand back a truncated one.)
+pub fn accept_generation(raw: &str, out: String, terms: &[String], cancelled: bool) -> String {
+    if cancelled {
+        eprintln!("[vzt-flow] cleanup: generation was cut short by the deadline; discarding the partial output");
+        return String::new();
+    }
+    if is_glossary_echo(&out, terms) {
+        eprintln!(
+            "[vzt-flow] cleanup: model echoed the dictionary instead of correcting the \
+             transcript; discarding it and pasting the raw text"
+        );
+        return String::new();
+    }
+    if output_length_out_of_bounds(raw, &out) {
+        eprintln!(
+            "[vzt-flow] cleanup: output has {} words for a {}-word input (outside {:.0}%–{:.0}%) — \
+             the model likely dropped or invented content; discarding it and pasting the raw text",
+            out.split_whitespace().count(),
+            raw.split_whitespace().count(),
+            LENGTH_GUARD_MIN_RATIO * 100.0,
+            LENGTH_GUARD_MAX_RATIO * 100.0
+        );
+        return String::new();
+    }
+    out
+}
+
+/// Cleans `raw` through `clean_one`. Short input is one call; input over
+/// [`SEGMENT_ABOVE_WORDS`] is cleaned segment by segment ([`split_into_segments`]),
+/// sequentially, under the caller's single deadline: once `cancel` is set the
+/// remaining segments keep their raw words, and any segment whose cleanup is
+/// rejected or fails keeps its raw words too. So a long dictation can lose
+/// polish to the deadline, never content. Returns empty (→ raw fallback) when
+/// nothing at all was cleaned.
+pub fn clean_in_segments(
+    raw: &str,
+    mode: Mode,
+    cancel: &AtomicBool,
+    mut clean_one: impl FnMut(&str) -> Result<String>,
+) -> String {
+    let segments = split_into_segments(raw);
+    if segments.len() <= 1 {
+        return match clean_one(raw) {
+            Ok(t) if !t.trim().is_empty() => t,
+            Ok(_) => String::new(),
+            Err(e) => {
+                eprintln!("[vzt-flow] cleanup: generation failed ({e})");
+                String::new()
+            }
+        };
+    }
+    let mut out = Vec::with_capacity(segments.len());
+    let mut kept_raw = 0usize;
+    for (i, seg) in segments.iter().enumerate() {
+        let cleaned = if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            None
+        } else {
+            match clean_one(seg) {
+                Ok(t) if !t.trim().is_empty() => Some(t.trim().to_string()),
+                Ok(_) => None,
+                Err(e) => {
+                    eprintln!("[vzt-flow] cleanup: segment {}/{} failed ({e})", i + 1, segments.len());
+                    None
+                }
+            }
+        };
+        out.push(cleaned.unwrap_or_else(|| {
+            kept_raw += 1;
+            seg.clone()
+        }));
+    }
+    eprintln!(
+        "[vzt-flow] cleanup: {} words in {} segments; {} cleaned, {} kept raw",
+        raw.split_whitespace().count(),
+        segments.len(),
+        segments.len() - kept_raw,
+        kept_raw
+    );
+    if kept_raw == segments.len() {
+        return String::new();
+    }
+    // Polish restructures into paragraphs; keep segment boundaries as breaks.
+    out.join(if mode == Mode::Polish { "\n\n" } else { " " })
+}
+
 /// Builds the system-message instructions for a given mode/context. Kept as
 /// a free function (not tied to the llama-only impl) so it's unit-testable
 /// on every platform and reusable by any future provider.
@@ -526,8 +801,82 @@ pub fn build_summary_prompt() -> String {
      each with the owner if stated. If there are no action items, write \
      exactly \"- [ ] none\".\n\n\
      Base everything strictly on the transcript — do NOT invent participants, \
-     decisions, or tasks that weren't said. Output only the two sections."
+     decisions, or tasks that weren't said. Do NOT invent owners, dates or \
+     deadlines. If an action item has no stated owner, give it no owner. \
+     Them and Me are speaker labels, not named owners. Omit transcript item \
+     numbers. Prioritize explicit decisions, dates and commitments, even when \
+     mentioned only once; merge repeated discussion topics into one bullet. \
+     Do not turn general discussion into assigned tasks. \
+     Output only the two sections."
         .to_string()
+}
+
+/// Minimum number of consecutive words an output must have lifted from the
+/// context before it can be judged a context echo at all. Plays the role
+/// [`MIN_ECHOED_TERMS`] plays for [`is_glossary_echo`]: under this length a
+/// shared run is ordinary phrasing ("tell me about a time when you"), not
+/// recitation.
+const MIN_ECHOED_CONTEXT_WORDS: usize = 8;
+
+/// Fraction of the output that must be lifted from the context for it to
+/// count as an echo, in tenths (7 = 70%).
+const CONTEXT_ECHO_RATIO_TENTHS: usize = 7;
+
+/// Whether a generation is just the *context* recited back rather than an
+/// answer derived from it — the free-form analogue of [`is_glossary_echo`],
+/// and the same failure: Qwen3-1.7B decodes greedily, so given a prompt it
+/// has little to add to, the highest-probability continuation is a copy of
+/// the most recent text in its context window (gotcha (l)). For the
+/// interview coach that context is the user's own resume/notes, and the
+/// symptom is a "tip" that is a paragraph of their CV.
+///
+/// True when the output's longest run of words that also appears
+/// *contiguously* in `context` is at least [`MIN_ECHOED_CONTEXT_WORDS`] long
+/// **and** covers at least [`CONTEXT_ECHO_RATIO_TENTHS`] of the output. A
+/// contiguous run is the discriminator: a real tip reuses the context's
+/// vocabulary scattered through new sentences, whereas an echo reproduces
+/// its word order verbatim.
+///
+/// Same bias as `is_glossary_echo` — a false positive costs one tip (the
+/// caller degrades to no tip), a false negative shows the user their own
+/// resume and calls it advice.
+pub fn is_context_echo(out: &str, context: &str) -> bool {
+    let out_words = comparable_words(out);
+    let ctx_words = comparable_words(context);
+    if out_words.is_empty() || ctx_words.is_empty() {
+        return false;
+    }
+    let lifted = longest_shared_run(&out_words, &ctx_words);
+    lifted >= MIN_ECHOED_CONTEXT_WORDS
+        && lifted * 10 >= out_words.len() * CONTEXT_ECHO_RATIO_TENTHS
+}
+
+/// Splits text into lowercased words with surrounding punctuation stripped,
+/// so "resume." and "Resume" compare equal and a re-wrapped or re-punctuated
+/// copy of the context still reads as a copy.
+fn comparable_words(s: &str) -> Vec<String> {
+    s.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Length of the longest run of words present, in the same order and with no
+/// gaps, in both slices. Rolling-row DP: O(a*b) time, O(b) space — a coaching
+/// tip is ~90 words against a context capped in the low thousands, so this is
+/// microseconds, not a hot path worth optimizing further.
+fn longest_shared_run(a: &[String], b: &[String]) -> usize {
+    let mut prev = vec![0usize; b.len() + 1];
+    let mut cur = vec![0usize; b.len() + 1];
+    let mut best = 0usize;
+    for a_word in a {
+        for (j, b_word) in b.iter().enumerate() {
+            cur[j + 1] = if a_word == b_word { prev[j] + 1 } else { 0 };
+            best = best.max(cur[j + 1]);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    best
 }
 
 #[cfg(test)]
@@ -625,6 +974,72 @@ mod tests {
             let cancel = AtomicBool::new(false);
             let out = provider.clean("   \n\t  ", Mode::Polish, &ctx, &cancel).unwrap();
             assert_eq!(out, "");
+        }
+
+        #[test]
+        #[ignore = "loads the real model and prefills a multi-batch prompt"]
+        fn generate_raw_prefills_a_prompt_larger_than_the_native_batch() {
+            let Some(provider) = load_or_skip() else { return };
+            let user = format!("{}\nThe final codeword is cobalt. Return only that codeword.",
+                "This is background material that is not the answer. ".repeat(256));
+            assert!(user.split_whitespace().count() > 2048);
+            let out = provider.generate_raw("Return the final codeword from the end of the input. No explanation.",
+                &user, 12, &AtomicBool::new(false)).unwrap();
+            assert!(out.to_lowercase().contains("cobalt"), "tail of the prompt must survive prefill: {out:?}");
+        }
+
+        /// The free-form path against the real model. Everything else that
+        /// covers `generate_raw` exercises either the default trait body or
+        /// the scheduler's fake provider, so without this the *production*
+        /// implementation — and specifically the explicit-budget branch that
+        /// bypasses the [`MIN_NEW_TOKENS`] floor — is never actually run.
+        ///
+        /// `#[ignore]`d because, unlike the two tests above, this one really
+        /// decodes tokens: it pays the one-time Metal pipeline JIT (seconds)
+        /// on top of the model load, which is too much for every `cargo test`.
+        /// Run it explicitly:
+        /// `cargo test --release -p flow-core generate_raw_ -- --ignored --nocapture`
+        #[test]
+        #[ignore = "loads the real cleanup model and decodes tokens; run explicitly"]
+        fn generate_raw_respects_an_explicit_small_token_budget() {
+            let Some(provider) = load_or_skip() else { return };
+            let cancel = AtomicBool::new(false);
+            let started = Instant::now();
+            let out = provider
+                .generate_raw(
+                    "Answer in one short sentence. Output only the answer.",
+                    "What colour is a clear midday sky? /no_think",
+                    24,
+                    &cancel,
+                )
+                .unwrap();
+            let elapsed = started.elapsed();
+            eprintln!("generate_raw(24 tokens) -> {:?} in {:.2}s", out, elapsed.as_secs_f64());
+            assert!(!out.trim().is_empty(), "the real model produced nothing");
+            // 24 tokens at ~4 chars/token is ~96 characters. The assertion is
+            // deliberately loose (a 3x margin) — the point is that the budget
+            // was honoured at all, i.e. the explicit `Some(n)` branch ran and
+            // did not silently get floored up to MIN_NEW_TOKENS (300 tokens,
+            // ~1200 characters).
+            assert!(
+                out.chars().count() < 300,
+                "a 24-token budget produced {} chars; the explicit budget was ignored:\n{out}",
+                out.chars().count()
+            );
+        }
+
+        /// A cancel already set before the call must stop the free-form path
+        /// before it decodes anything — the same cooperative contract `clean`
+        /// has, and what the manager's preemption path depends on.
+        #[test]
+        #[ignore = "loads the real cleanup model; run explicitly"]
+        fn generate_raw_honours_a_preset_cancel() {
+            let Some(provider) = load_or_skip() else { return };
+            let cancel = AtomicBool::new(true);
+            let out = provider
+                .generate_raw("You are terse.", "Say something.", 300, &cancel)
+                .unwrap();
+            assert_eq!(out, "", "a pre-cancelled generation still produced output");
         }
     }
 
@@ -866,6 +1281,64 @@ mod tests {
         assert!(p.contains("do NOT invent"));
     }
 
+    /// Gotcha (l): whatever trails the system prompt is what the model
+    /// recites when it has little to say. The no-invention rule is a
+    /// constraint, not the task — it must be *in* the prompt but never the
+    /// last thing in it.
+    #[test]
+    fn summary_prompt_keeps_the_task_instruction_last() {
+        let p = build_summary_prompt();
+        let no_invention = "Do NOT invent owners, dates or deadlines. If an action item has no \
+                            stated owner, give it no owner.";
+        assert!(p.contains(no_invention), "the no-invention rule is missing:\n{p}");
+        assert!(
+            p.trim_end().ends_with("Output only the two sections."),
+            "the task instruction must be in tail position:\n{p}"
+        );
+        assert!(
+            !p.trim_end().ends_with(no_invention),
+            "the no-invention rule displaced the task instruction from the tail"
+        );
+    }
+
+    /// The default trait body is what keeps every existing implementor
+    /// compiling, and it must degrade (empty = "no usable output") rather
+    /// than error, because every `generate_raw` caller is best-effort.
+    #[test]
+    fn generate_raw_default_impl_returns_empty() {
+        let cancel = AtomicBool::new(false);
+        assert_eq!(PassthroughProvider.generate_raw("sys", "user", 90, &cancel).unwrap(), "");
+    }
+
+    #[test]
+    fn context_echo_catches_a_verbatim_slice_of_the_context() {
+        let context = "I led the migration of the billing service from Rails to Go, cutting \
+                       p99 latency by 40 percent and mentoring two junior engineers.";
+        let out = "I led the migration of the billing service from Rails to Go, cutting p99 \
+                   latency by 40 percent";
+        assert!(is_context_echo(out, context));
+    }
+
+    #[test]
+    fn context_echo_ignores_a_real_answer_that_merely_reuses_the_vocabulary() {
+        let context = "I led the migration of the billing service from Rails to Go, cutting \
+                       p99 latency by 40 percent and mentoring two junior engineers.";
+        // Same nouns, different sentence: not a recitation.
+        let out = "Name the billing migration, then give the p99 number — a concrete latency \
+                   figure lands better than the word 'mentoring', and they asked about impact.";
+        assert!(!is_context_echo(out, context));
+    }
+
+    #[test]
+    fn context_echo_needs_a_long_enough_run_and_never_panics_on_empty() {
+        let context = "Tell me about a time you shipped something hard.";
+        // Seven shared words: under the floor, so ordinary shared phrasing
+        // rather than an echo.
+        assert!(!is_context_echo("Tell me about a time you shipped", context));
+        assert!(!is_context_echo("", context));
+        assert!(!is_context_echo("anything at all", ""));
+    }
+
     #[test]
     fn short_input_uses_the_min_token_floor() {
         // A one-sentence dictation (~40 chars) shouldn't get a smaller
@@ -917,5 +1390,141 @@ mod tests {
     fn prompt_fits_context_never_panics_on_pathological_input() {
         assert!(!prompt_fits_context(u32::MAX, CONTEXT_SIZE));
         assert!(!prompt_fits_context(CONTEXT_SIZE, 0));
+    }
+
+    #[test]
+    fn explicit_budget_is_clamped_by_the_ceiling() {
+        // A request of 100_000 tokens should be clamped to MAX_NEW_TOKENS_CEILING,
+        // not silently allowed because the context has theoretical room for it.
+        assert_eq!(explicit_new_tokens(100_000, 500), MAX_NEW_TOKENS_CEILING);
+        // With a nearly-full context (8000 of 8192 tokens used), the remainder
+        // should be the limiting factor instead (8192 - 8000 = 192 < 3000).
+        let remainder = (CONTEXT_SIZE - 8000) as i32;
+        assert_eq!(explicit_new_tokens(100_000, 8000), remainder);
+        assert!(explicit_new_tokens(100_000, 8000) < MAX_NEW_TOKENS_CEILING);
+        // A modest explicit budget within the ceiling should pass through unchanged,
+        // clamped only to the context remainder.
+        assert_eq!(explicit_new_tokens(90, 500), 90);
+    }
+
+    // ---- B6: long-text cleanup cannot drop content ----
+
+    /// Verbatim raw text from history.jsonl (2026-07-15 21:49): 51 words.
+    const REAL_SUMMARIZED_RAW: &str = "Use this part of the logo just TX3 and then create the design we \
+        don't need to go elaborate like this like we see how all the other cards are I want to keep it \
+        simple like that and then give me three more designs that we can choose from so we can see \
+        what works best for the brand";
+
+    #[test]
+    fn a_cleanup_that_summarized_a_long_dictation_is_rejected() {
+        // What the model actually pasted for it (ratio 0.18).
+        let out = "TX3\n\nCreate the design\n\nGive me three more designs";
+        assert!(REAL_SUMMARIZED_RAW.split_whitespace().count() > LENGTH_GUARD_MIN_WORDS);
+        assert!(output_length_out_of_bounds(REAL_SUMMARIZED_RAW, out));
+        assert_eq!(accept_generation(REAL_SUMMARIZED_RAW, out.to_string(), &[], false), "");
+    }
+
+    fn words(n: usize, w: &str) -> String {
+        vec![w; n].join(" ")
+    }
+
+    #[test]
+    fn a_normal_filler_cleanup_of_a_long_dictation_is_accepted() {
+        // 60 words in, 10% fillers removed.
+        let raw = format!("{} um uh um uh um uh", words(54, "word"));
+        let out = format!("{}.", words(54, "word"));
+        assert!(!output_length_out_of_bounds(&raw, &out));
+        assert_eq!(accept_generation(&raw, out.clone(), &[], false), out);
+    }
+
+    #[test]
+    fn an_expanded_output_is_rejected() {
+        let raw = words(50, "word");
+        let out = words(71, "word"); // 142%
+        assert!(output_length_out_of_bounds(&raw, &out));
+        assert!(!output_length_out_of_bounds(&raw, &words(70, "word")), "140% is the inclusive edge");
+    }
+
+    #[test]
+    fn short_dictations_are_never_length_guarded() {
+        assert!(!output_length_out_of_bounds("um so yes please", "Yes."));
+        assert!(!output_length_out_of_bounds(&words(40, "w"), "w"));
+    }
+
+    #[test]
+    fn a_generation_cut_short_by_the_deadline_is_never_accepted() {
+        // The cancel flag stops generation mid-sentence and returns what was
+        // decoded so far. That truncated text must not pass as a cleanup.
+        let raw = "Please send the report to Dana before Friday.";
+        assert_eq!(accept_generation(raw, "Please send the".to_string(), &[], true), "");
+    }
+
+    /// 30 sentences of 10 words.
+    fn thirty_sentences() -> String {
+        (1..=30)
+            .map(|i| format!("Sentence number {i} has exactly ten words in it ok."))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn long_input_splits_on_sentence_boundaries_into_80_to_120_word_segments() {
+        let text = thirty_sentences();
+        let segs = split_into_segments(&text);
+        assert!(segs.len() >= 3, "300 words must split: {}", segs.len());
+        for s in &segs {
+            let n = s.split_whitespace().count();
+            assert!((80..=120).contains(&n) || s == segs.last().unwrap(), "segment of {n} words");
+            assert!(s.trim_end().ends_with('.'), "segment must end on a sentence: {s:?}");
+        }
+        let rejoined: Vec<&str> = segs.iter().flat_map(|s| s.split_whitespace()).collect();
+        let original: Vec<&str> = text.split_whitespace().collect();
+        assert_eq!(rejoined, original, "segmentation must not add, drop or reorder a word");
+    }
+
+    #[test]
+    fn a_run_on_sentence_with_no_punctuation_is_still_bounded() {
+        let text = words(300, "and");
+        let segs = split_into_segments(&text);
+        assert!(segs.iter().all(|s| s.split_whitespace().count() <= 120));
+        assert_eq!(segs.iter().map(|s| s.split_whitespace().count()).sum::<usize>(), 300);
+    }
+
+    #[test]
+    fn inputs_at_or_under_the_threshold_are_one_segment() {
+        let t = words(120, "w");
+        assert_eq!(split_into_segments(&t), vec![t.clone()]);
+    }
+
+    #[test]
+    fn a_segment_the_model_mangles_keeps_its_raw_words_and_the_rest_are_cleaned() {
+        let raw = thirty_sentences();
+        let cancel = AtomicBool::new(false);
+        let mut n = 0;
+        let out = clean_in_segments(&raw, Mode::Clean, &cancel, |seg| {
+            n += 1;
+            if n == 2 {
+                Ok(String::new()) // this segment's generation was rejected
+            } else {
+                Ok(seg.replace("ok.", "OK."))
+            }
+        });
+        let segs = split_into_segments(&raw);
+        assert!(n >= 3);
+        assert!(out.contains(&segs[1]), "segment 2 must survive verbatim");
+        assert!(out.contains("OK."), "the other segments must still be cleaned");
+        assert_eq!(out.split_whitespace().count(), raw.split_whitespace().count());
+    }
+
+    #[test]
+    fn segments_after_the_deadline_fall_back_to_raw_instead_of_being_lost() {
+        let raw = thirty_sentences();
+        let cancel = AtomicBool::new(false);
+        let out = clean_in_segments(&raw, Mode::Clean, &cancel, |seg| {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed); // deadline hits during seg 1
+            Ok(seg.replace("ok.", "OK."))
+        });
+        assert_eq!(out.split_whitespace().count(), raw.split_whitespace().count());
+        assert!(out.ends_with("in it ok."), "later segments must be raw, not dropped: {out}");
     }
 }

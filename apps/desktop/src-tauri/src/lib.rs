@@ -1,7 +1,9 @@
 mod commands;
+mod commands_meeting;
 mod coordinator;
 mod daemon;
 mod meeting_ctl;
+mod notepad;
 mod overlay;
 mod settings;
 mod state;
@@ -11,6 +13,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use flow_core::config::Config;
+use flow_core::model_manager::ModelCommand;
 use state::{AppState, LockRecover};
 use tauri::Manager;
 
@@ -40,8 +43,55 @@ fn install_panic_hook() {
     }));
 }
 
+/// Points this process's stderr at the persistent log file
+/// (`flow_core::logfile::log_file_path`, `~/Library/Logs/VZT Flow/vzt-flow.log`
+/// on macOS), rotating it at launch past 5 MB.
+///
+/// Every diagnostic here is an `eprintln!`, and an app launched from Finder,
+/// the Dock or at login has stderr on `/dev/null` — so until now a normally
+/// launched VZT Flow recorded nothing about a dictation that failed. With fd 2
+/// redirected, every existing `eprintln!`, the panic hook and llama.cpp's own
+/// output land in the file with no call-site changes. Set
+/// `VZT_FLOW_LOG_STDERR=1` to keep stderr where the launcher put it.
+#[cfg(unix)]
+fn redirect_stderr_to_log() -> Option<std::path::PathBuf> {
+    use std::os::fd::AsRawFd;
+    if !flow_core::logfile::should_redirect(std::env::var_os(flow_core::logfile::LOG_STDERR_ENV).as_deref()) {
+        return None;
+    }
+    let path = flow_core::logfile::log_file_path()?;
+    match flow_core::logfile::open_for_append(&path) {
+        Ok(file) => {
+            // fd 2 now refers to the file; dropping `file` closes only the
+            // original descriptor.
+            if unsafe { libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO) } == -1 {
+                eprintln!("[vzt-flow] could not redirect stderr to {}: {}", path.display(), std::io::Error::last_os_error());
+                return None;
+            }
+            Some(path)
+        }
+        Err(e) => {
+            eprintln!("[vzt-flow] could not open log file {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn redirect_stderr_to_log() -> Option<std::path::PathBuf> {
+    None
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let log_path = redirect_stderr_to_log();
+    eprintln!(
+        "[vzt-flow] ==== VZT Flow {} starting (pid {}) at {} — log: {} ====",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        flow_core::logfile::timestamp(),
+        log_path.as_deref().map(|p| p.display().to_string()).unwrap_or_else(|| "stderr".to_string())
+    );
     install_panic_hook();
 
     #[allow(unused_mut)]
@@ -77,6 +127,14 @@ pub fn run() {
             commands::test_overlay,
             commands::get_model_status,
             commands::start_model_download,
+            commands_meeting::get_meeting_snapshot,
+            commands_meeting::save_meeting_notes,
+            commands_meeting::set_interview_mode,
+            commands_meeting::open_meeting_notes,
+            commands_meeting::reexport_meeting,
+            commands_meeting::get_interview_context,
+            commands_meeting::set_interview_context,
+            commands_meeting::reveal_in_finder,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -115,6 +173,8 @@ pub fn run() {
                 settings::show_settings(&handle);
             }
 
+            let config_preload = config.preload_models_at_launch;
+
             let (coordinator_tx, hotkey_active) =
                 coordinator::spawn(handle.clone(), config, is_recording);
             *app.state::<AppState>().coordinator_tx.lock_or_recover() = Some(coordinator_tx);
@@ -124,6 +184,26 @@ pub fn run() {
                      \"Start/Stop dictation\" item, then grant Input Monitoring permission \
                      and restart the app to enable the hardware hotkey."
                 );
+            }
+
+            // Optional launch-time preload (config: preload_models_at_launch,
+            // default false). Off by default because a resident Parakeet
+            // engine is ~2GB against a ~30-40MB idle baseline. Gated on the
+            // model actually being installed so a fresh install can't fire a
+            // doomed load, and skipped if a meeting session somehow already
+            // owns an engine. The idle-unload timer still applies, so an
+            // unused preload releases the memory after idle_unload_secs.
+            if config_preload
+                && flow_core::models::check_parakeet_model()
+                    .map(|s| s.present)
+                    .unwrap_or(false)
+                && !meeting_ctl::is_active(&handle)
+            {
+                let tx = app.state::<AppState>().model_cmd_tx.lock_or_recover().clone();
+                if let Some(tx) = tx {
+                    eprintln!("[vzt-flow] preloading the speech model at launch (preload_models_at_launch)");
+                    let _ = tx.send(ModelCommand::Warmup);
+                }
             }
 
             // Daemon control socket: started after the coordinator so
@@ -138,6 +218,11 @@ pub fn run() {
             // Pre-create (hidden) so the first `show_overlay` call has no
             // window-creation latency mid-recording.
             let _ = overlay::ensure_overlay(&handle);
+
+            // Pre-create the hidden notepad window too, so the first
+            // `notepad::open` (a meeting starting, or the tray's "Open
+            // meeting notes") has no window-creation latency.
+            let _ = notepad::ensure_window(&handle);
 
             // Background meeting auto-detector (Zoom/Meet/Teams). Always
             // spawned; it no-ops when `meeting_auto = "off"` and reads the

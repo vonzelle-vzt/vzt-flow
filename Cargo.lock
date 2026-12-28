@@ -1545,9 +1545,10 @@ dependencies = [
 
 [[package]]
 name = "flow-cli"
-version = "0.3.5"
+version = "0.3.8"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "ctrlc",
  "flow-core",
@@ -1558,7 +1559,7 @@ dependencies = [
 
 [[package]]
 name = "flow-core"
-version = "0.3.5"
+version = "0.3.8"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5765,12 +5766,13 @@ dependencies = [
 
 [[package]]
 name = "vzt-flow-desktop"
-version = "0.3.5"
+version = "0.3.8"
 dependencies = [
  "anyhow",
  "arboard",
  "core-foundation",
  "flow-core",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "serde",
