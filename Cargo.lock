@@ -1600,6 +1600,7 @@ dependencies = [
  "indicatif",
  "interprocess",
  "llama-cpp-2",
+ "llama-cpp-sys-2",
  "objc2",
  "objc2-app-kit",
  "objc2-application-services",

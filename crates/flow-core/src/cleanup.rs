@@ -202,6 +202,39 @@ mod llama_impl {
     use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
     use llama_cpp_2::sampling::LlamaSampler;
     use std::num::NonZeroU32;
+    use std::sync::atomic::{AtomicBool as LogFlag, Ordering as LogOrdering};
+
+    /// Keeps llama.cpp's warnings and errors on stderr (the app's log file)
+    /// and drops the rest: 0.1.161 writes ~210 KB of debug lines per
+    /// generation. Not `void_logs()`, because some failures are *only* logged:
+    /// a missing GPU silently falls back to CPU, and an `Err` from `decode`
+    /// does not carry its cause.
+    fn quiet_logs() {
+        unsafe extern "C" fn log(
+            level: llama_cpp_sys_2::ggml_log_level,
+            text: *const std::os::raw::c_char,
+            _user: *mut std::os::raw::c_void,
+        ) {
+            // CONT continues the previous line, so it shares that line's fate.
+            static SHOWN: LogFlag = LogFlag::new(false);
+            let show = if level == llama_cpp_sys_2::GGML_LOG_LEVEL_CONT {
+                SHOWN.load(LogOrdering::Relaxed)
+            } else {
+                let s = level == llama_cpp_sys_2::GGML_LOG_LEVEL_WARN
+                    || level == llama_cpp_sys_2::GGML_LOG_LEVEL_ERROR;
+                SHOWN.store(s, LogOrdering::Relaxed);
+                s
+            };
+            if show && !text.is_null() {
+                use std::io::Write;
+                // Not `eprint!`, which panics if stderr is closed: unwinding
+                // into C++ would abort the app.
+                let line = unsafe { std::ffi::CStr::from_ptr(text) };
+                let _ = std::io::stderr().write_all(line.to_bytes());
+            }
+        }
+        unsafe { llama_cpp_sys_2::llama_log_set(Some(log), std::ptr::null_mut()) };
+    }
 
     // Bound each native decode and allow cancellation between prefill batches.
     // Preserve the previous native logical batch size for short prompts.
@@ -224,10 +257,8 @@ mod llama_impl {
                 );
             }
             let started = Instant::now();
-            let mut backend = LlamaBackend::init().context("failed to init llama.cpp backend")?;
-            // 0.1.161 writes ~210 KB of debug lines to stderr per generation.
-            // Failures still reach us as `Err`s from the calls themselves.
-            backend.void_logs();
+            let backend = LlamaBackend::init().context("failed to init llama.cpp backend")?;
+            quiet_logs();
             // Offload every layer to Metal; llama.cpp caps this at the
             // model's actual layer count, so a large number just means
             // "as much as fits".

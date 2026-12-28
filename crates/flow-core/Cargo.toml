@@ -37,6 +37,9 @@ encoding_rs = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Same crate llama-cpp-2 already builds on; named here only for
+# `llama_log_set` (see `quiet_logs` in cleanup.rs).
+llama-cpp-sys-2 = "0.1"
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSRunningApplication"] }
