@@ -32,9 +32,18 @@
 //! is in flight, comes up for air every [`SLICE`] to look at what has
 //! arrived. Something strictly more urgent takes the model away from the
 //! running job: cancel → [`PREEMPT_GRACE`] → **join** → requeue the
-//! displaced request, up to [`MAX_PREEMPTIONS`] times before it is allowed
-//! to finish regardless (a steady drip of dictations must not starve the
-//! summary forever).
+//! displaced request.
+//!
+//! A displaced request starts over, so how often that may happen is capped,
+//! and the cap depends on who is asking ([`max_preemptions`]). A coaching tip
+//! may interrupt a job only while it has been preempted fewer than
+//! [`MAX_PREEMPTIONS`] times. Interactive work may go on interrupting up to
+//! [`MAX_INTERACTIVE_PREEMPTIONS`], because a dictation stuck behind a summary
+//! can run out its caller's deadline and paste uncleaned. Both limits read the
+//! same count, so no job is ever restarted more than
+//! [`MAX_INTERACTIVE_PREEMPTIONS`] times: the run after that finishes
+//! regardless, and a steady drip of dictations cannot starve the summary
+//! forever.
 //!
 //! Two invariants hold on every path through that machinery:
 //!
@@ -96,10 +105,29 @@ const SLICE: Duration = Duration::from_millis(100);
 /// afterwards either way (gotcha (e)).
 const PREEMPT_GRACE: Duration = Duration::from_millis(250);
 
-/// Starvation cap. After being preempted this many times a request runs to
-/// completion regardless of what else arrives, so a steady drip of
-/// dictations can never stop a meeting summary from ever finishing.
+/// Once a request has been preempted this many times, only
+/// [`Priority::Interactive`] work may still take the model from it.
 const MAX_PREEMPTIONS: u8 = 2;
+
+/// Starvation cap. After this many preemptions, by anyone, a request runs to
+/// completion regardless of what else arrives, so a steady drip of dictations
+/// can never stop a meeting summary from ever finishing.
+///
+/// A summary pass is bounded at 12–20s, so it only needs one gap that long
+/// between dictations. Ten interruptions without such a gap is minutes of
+/// unbroken dictation, and costs at most ten discarded partial runs. Past the
+/// cap a dictation can again wait out a whole pass and paste raw, which is why
+/// this is much higher than [`MAX_PREEMPTIONS`].
+const MAX_INTERACTIVE_PREEMPTIONS: u8 = 10;
+
+/// How many times a job may already have been preempted and still lose the
+/// model to work of priority `arriving`.
+fn max_preemptions(arriving: Priority) -> u8 {
+    match arriving {
+        Priority::Interactive => MAX_INTERACTIVE_PREEMPTIONS,
+        Priority::Coaching | Priority::Background => MAX_PREEMPTIONS,
+    }
+}
 
 pub enum CleanupCommand {
     Clean {
@@ -192,7 +220,7 @@ fn ensure_loaded(
 
 /// A free-form generation waiting for (or displaced from) the worker: the
 /// request, the caller blocked on its answer, and how many times it has
-/// already been preempted — the counter [`MAX_PREEMPTIONS`] caps.
+/// already been preempted — the counter [`max_preemptions`] caps.
 struct PendingGen {
     req: GenRequest,
     reply: mpsc::Sender<Result<String, String>>,
@@ -363,9 +391,11 @@ enum Outcome {
 /// Three exits, and **all three join `handle`**: the generation replied; the
 /// deadline passed (cancel → [`CANCEL_GRACE`] → join, passing along anything
 /// it returned in that window); or something strictly more urgent than `in_flight`
-/// arrived and `preemptible` is set (cancel → [`PREEMPT_GRACE`] → join). The
-/// grace periods are courtesies that let the thread hand back its result on
-/// its own; the join is unconditional either way (gotcha (e)).
+/// arrived and `preempt_count` is still under that arrival's
+/// [`max_preemptions`] (cancel → [`PREEMPT_GRACE`] → join). A `preempt_count`
+/// of `None` means the job is never preempted. The grace periods are courtesies
+/// that let the thread hand back its result on its own; the join is
+/// unconditional either way (gotcha (e)).
 #[allow(clippy::too_many_arguments)]
 fn await_generation(
     gen_rx: &mpsc::Receiver<anyhow::Result<String>>,
@@ -374,7 +404,7 @@ fn await_generation(
     external_cancel: Option<&AtomicBool>,
     deadline: Instant,
     in_flight: Priority,
-    preemptible: bool,
+    preempt_count: Option<u8>,
     mailbox: &mut Mailbox,
     cmd_rx: &mpsc::Receiver<CleanupCommand>,
     disconnected: &mut bool,
@@ -407,9 +437,13 @@ fn await_generation(
             *disconnected = true;
         }
         // Strictly more urgent only (`Priority`'s Ord is most-urgent-first),
-        // so same-priority work never interrupts, and the starvation cap is
-        // checked by the caller via `preemptible`.
-        if preemptible && matches!(mailbox.best_priority(), Some(p) if p < in_flight) {
+        // so same-priority work never interrupts. Looking at the most urgent
+        // arrival alone is enough: it also has the highest cap.
+        let preempted = match (mailbox.best_priority(), preempt_count) {
+            (Some(arriving), Some(n)) => arriving < in_flight && n < max_preemptions(arriving),
+            _ => false,
+        };
+        if preempted {
             cancel.store(true, Ordering::Relaxed);
             let _ = gen_rx.recv_timeout(PREEMPT_GRACE);
             break Outcome::Preempted;
@@ -458,7 +492,7 @@ fn run_clean_with_deadline(
         // A dictation is never preempted: the user is waiting on it, and
         // nothing outranks Interactive. Stated explicitly rather than left to
         // follow from the priority comparison.
-        false,
+        None,
         mailbox,
         cmd_rx,
         disconnected,
@@ -488,7 +522,7 @@ fn run_clean_with_deadline(
             false,
             format!("{timeout_ms}ms deadline exceeded; cancelled generation and pasting raw"),
         ),
-        // Unreachable while `preemptible` is false above. Handled as a raw
+        // Unreachable while `preempt_count` is `None` above. Handled as a raw
         // fallback rather than with an `unreachable!()`, because a panic here
         // would take the whole manager thread down and the hotkey would
         // silently stop cleaning up (the shape of gotcha (i)).
@@ -655,7 +689,7 @@ fn spawn_with_loader(
                             // not count against it.
                             Instant::now() + Duration::from_millis(req.timeout_ms),
                             req.priority,
-                            preempt_count < MAX_PREEMPTIONS,
+                            Some(preempt_count),
                             &mut mailbox,
                             &cmd_rx,
                             &mut disconnected,
@@ -1022,30 +1056,29 @@ mod tests {
         );
     }
 
-    /// Starvation cap. Two preemptions are allowed; at `MAX_PREEMPTIONS` the
-    /// request runs to completion even though a higher-priority job is
-    /// waiting, so a steady drip of dictations can never stop a summary from
-    /// ever finishing.
+    /// Interrupts the in-flight summary `times` times with work that
+    /// `interrupt` sends, waiting for each interruption to be served.
+    fn preempt_summary<T>(h: &Harness, times: u8, interrupt: impl Fn(&str) -> mpsc::Receiver<T>) {
+        for n in 1..=times {
+            h.wait_until_live(1);
+            interrupt(&format!("interruption {n}"))
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("preemption {n} did not happen: {e}"));
+        }
+        h.wait_until_live(1);
+    }
+
+    /// The cap for everything but dictation: once a summary has been preempted
+    /// `MAX_PREEMPTIONS` times, a coaching tip waits for it to finish.
     #[test]
-    fn a_request_preempted_twice_runs_to_completion_the_third_time() {
+    fn coaching_cannot_preempt_a_summary_that_was_already_preempted_twice() {
         assert_eq!(MAX_PREEMPTIONS, 2, "this test encodes the cap it is testing");
         let h = Harness::new(FakeProvider::new("SUMMARY", 3, Duration::from_millis(1_500)));
 
         let summary_rx = h.generate("SUMMARY transcript", Priority::Background, 60_000);
+        preempt_summary(&h, 2, |tip| h.generate(tip, Priority::Coaching, 5_000));
 
-        for (n, raw) in ["one", "two"].iter().enumerate() {
-            h.wait_until_live(1);
-            let clean_rx = h.clean(raw, 5_000);
-            clean_rx
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap_or_else(|e| panic!("preemption {} did not happen: {e}", n + 1));
-        }
-
-        // Third attempt: preempt_count is at the cap, so this dictation must
-        // wait rather than displace the summary again.
-        h.wait_until_live(1);
-        let third_rx = h.clean("three", 5_000);
-
+        let third_rx = h.generate("three", Priority::Coaching, 5_000);
         let summary = summary_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("the summary must finish rather than be preempted forever");
@@ -1055,9 +1088,63 @@ mod tests {
             "at MAX_PREEMPTIONS the summary must run to completion, not be cancelled again"
         );
         assert_eq!(
-            third_rx.recv_timeout(Duration::from_secs(10)).unwrap().text,
-            "cleaned: three"
+            third_rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap(),
+            "generated: three"
         );
+    }
+
+    /// A dictation that queues behind a summary can run out its caller's
+    /// deadline and paste raw, so it may still interrupt one that has used up
+    /// `MAX_PREEMPTIONS`. The third run here would hold the worker for 30s.
+    #[test]
+    fn a_dictation_still_preempts_a_summary_that_was_already_preempted_twice() {
+        let h = Harness::new(FakeProvider::new("SUMMARY", 3, Duration::from_secs(30)));
+
+        let summary_rx = h.generate("SUMMARY transcript", Priority::Background, 60_000);
+        preempt_summary(&h, MAX_PREEMPTIONS, |raw| h.clean(raw, 5_000));
+
+        let result = h
+            .clean("three", 5_000)
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a dictation must not wait behind a twice-preempted summary");
+        assert_eq!(result.text, "cleaned: three");
+        assert!(result.used_llm);
+
+        assert_eq!(
+            summary_rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap(),
+            "generated: SUMMARY transcript"
+        );
+    }
+
+    /// Starvation cap. After `MAX_INTERACTIVE_PREEMPTIONS` the summary runs to
+    /// completion even though a dictation is waiting, and both are answered,
+    /// once each.
+    #[test]
+    fn a_summary_finishes_after_the_interactive_preemption_cap() {
+        let runs = usize::from(MAX_INTERACTIVE_PREEMPTIONS) + 1;
+        let h = Harness::new(FakeProvider::new("SUMMARY", runs, Duration::from_millis(1_500)));
+
+        let summary_rx = h.generate("SUMMARY transcript", Priority::Background, 60_000);
+        preempt_summary(&h, MAX_INTERACTIVE_PREEMPTIONS, |raw| h.clean(raw, 5_000));
+
+        let last_rx = h.clean("last", 5_000);
+        let summary = summary_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the summary must finish rather than be preempted forever");
+        assert_eq!(
+            summary.unwrap(),
+            "generated: SUMMARY transcript",
+            "at the interactive cap the summary must run to completion, not be cancelled again"
+        );
+        assert_eq!(
+            last_rx.recv_timeout(Duration::from_secs(10)).unwrap().text,
+            "cleaned: last"
+        );
+
+        // The manager has dropped both reply senders, so a second answer
+        // would show up here instead of a disconnect.
+        assert_eq!(summary_rx.recv(), Err(mpsc::RecvError));
+        assert!(last_rx.recv().is_err());
     }
 
     #[test]
