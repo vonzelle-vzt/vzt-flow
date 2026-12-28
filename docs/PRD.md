@@ -61,7 +61,7 @@ extended (a concurrent workstream may be mid-merge)
 | Rolling transcription (transcribe-during-recording) | ✅ | Shipped `f3618e8`. `crates/flow-core/src/rolling.rs`. For long holds, silence-completed chunks are cut (reusing the chunker's `plan_cut` + seam-dedup) and transcribed on the shared engine **while recording continues**, so at release only the final <35s tail runs. Measured on a ~7min45s (465s) M5 clip: end-latency after release **25.15s → 0.53s** (batch vs. rolling), identical 7745-char transcript, 15 chunks transcribed during recording. Audio is streamed via an incremental resampler and dropped per-chunk so the capture buffer stays small (peak RSS remains ONNX-inference-bound, ~11GB, unchanged). A subdued live-preview line shows the raw tail during recording. Config `rolling_transcription` (default on); recordings <35s are unaffected (no chunks → single transcribe at release). Verify with hidden `flow rolling-test <file>`. |
 | Accidental-press guard | ✅ | Shipped `f3618e8`. Right Option is macOS's special-character modifier (Option+e = ´ …). Holding it and pressing any other key is treated as typing, not push-to-talk: the tap (`crates/flow-core/src/hotkey.rs`) reports the keyDown-during-hold, the coordinator suppresses the hands-free toggle and **discards** any already-started recording. `ListenOnly` tap, so the typed character still reaches the app. |
 | Paste verification | ✅ | Shipped `f3618e8`. `crates/flow-core/src/insert.rs`. ~150ms after the synthetic Cmd+V, the focused field's value is read via the Accessibility API (`kAXFocusedUIElement`→`kAXValue`); if readable and the transcript tail is missing, the paste is retried once, then (still missing) left on the clipboard with a "paste may have failed" overlay + notification. Unreadable value (most web/Electron/secure fields) → assume success (prior behavior). Bounded to <400ms. |
-| Cross-platform builds | ✅ macOS · 🚧 Windows · 🚧 Linux | CI (`build.yml`/`release.yml`) builds macOS Apple Silicon (`aarch64-apple-darwin`, primary/tested) and Intel (`x86_64-apple-darwin`, CI-built, never run on real Intel hardware — effective OS floor is macOS 13.3, not the 12.0 `tauri.conf.json` advertises). Windows x64 (`x86_64-pc-windows-msvc`) is CI-built and experimental (never run on real hardware); Windows Arm (`aarch64-pc-windows-msvc`) is attempted as an allowed-to-fail job. Linux x64 (`x86_64-unknown-linux-gnu`) is CI-built + tested (`.deb` + `.AppImage`), never run on real Linux hardware: X11 is full (hotkey/paste/tray/overlay), Wayland is degraded (no global hotkey across native apps, clipboard-only paste) — see [docs/USAGE-Linux.md](USAGE-Linux.md). |
+| Cross-platform builds | ✅ macOS · 🚧 Windows · 🚧 Linux | CI (`build.yml`/`release.yml`) builds macOS Apple Silicon (`aarch64-apple-darwin`, primary/tested) and Intel (`x86_64-apple-darwin`, CI-built, never run on real Intel hardware — effective OS floor is macOS 13.3, not the 12.0 `tauri.conf.json` advertises). Windows x64 (`x86_64-pc-windows-msvc`) is CI-built and experimental (verified on real Windows 11 hardware 2026-07-10); Windows Arm (`aarch64-pc-windows-msvc`) is attempted as an allowed-to-fail job. Linux x64 (`x86_64-unknown-linux-gnu`) is CI-built + tested (`.deb` + `.AppImage`), never run on real Linux hardware: X11 is full (hotkey/paste/tray/overlay), Wayland is degraded (no global hotkey across native apps, clipboard-only paste) — see [docs/USAGE-Linux.md](USAGE-Linux.md). |
 
 ## Non-functional requirements
 
@@ -239,15 +239,13 @@ meeting mode's system-audio capture, and macOS attributes that grant to the
 mints a new code signature, and macOS silently revokes Input
 Monitoring/Accessibility grants tied to the old signature — no error dialog,
 the hotkey just stops working. Documented fix: remove+re-add the grant (not
-just re-toggle) after every rebuild, or sign with a stable identity so
-grants survive rebuilds (not yet done — see Out of scope below).
+just re-toggle) after every rebuild. Release builds are signed and notarized,
+so their grants survive updates; only local unsigned `cargo tauri build`
+rebuilds still drop them.
 
 ## Out of scope / roadmap
 
-- **Code signing + notarization** — would make Accessibility/Input
-  Monitoring grants survive rebuilds; currently a manual remove/re-add dance
-  after every unsigned rebuild.
-- **Windows real-hardware validation** — the Windows daemon control socket
+- **Windows real-hardware validation (DONE, 2026-07-10)** — the Windows daemon control socket
   now ships over a native named pipe (`\\.\pipe\vzt-flow-daemon`, `11493ce`+
   `519004f`+`3ca31c8`): `flow status`/`toggle`/`cancel`, the daemon-driven
   overlay for `flow listen`, and the MCP daemon path are all daemon-first on

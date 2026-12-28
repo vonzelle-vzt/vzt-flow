@@ -888,11 +888,7 @@ require a restart: [docs/USAGE-macOS.md#config-reference-configtoml](docs/USAGE-
 
 - Windows per-app profiles + `clean`/`polish` cleanup LLM (still macOS-only;
   the daemon control socket already works on Windows over a named pipe)
-- Real-hardware validation on Windows (everything today is CI-built, never
-  hand-tested — see [docs/USAGE-Windows.md](docs/USAGE-Windows.md))
 - Apple's on-device `SpeechAnalyzer` as an alternate ASR engine option
-- Code signing/notarization so permission grants survive rebuilds without
-  the manual remove/re-add workaround
 - A dedicated "polish for Claude Code" cleanup mode tuned for dictating
   prompts rather than prose
 - Command mode ("rewrite selection") — voice-driven editing of existing

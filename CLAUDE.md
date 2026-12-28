@@ -276,9 +276,9 @@ Push a `v*` tag on `main` and `.github/workflows/release.yml` does the rest:
 builds every platform, signs + notarizes + staples the macOS dmgs, publishes
 the GitHub Release, then bumps the Homebrew cask.
 
-Bump the version in **three** places first — `Cargo.toml` (workspace),
-`apps/desktop/package.json`, `apps/desktop/src-tauri/tauri.conf.json` — plus a
-`CHANGELOG.md` entry.
+Bump the version in **four** places first — `Cargo.toml` (workspace),
+`apps/desktop/package.json`, `apps/desktop/src-tauri/tauri.conf.json`,
+`mcp/package.json` — plus a `CHANGELOG.md` entry.
 
 **Three install paths, and nothing in THIS repo updates the third.** The
 Releases page and `scripts/install.sh` both resolve `releases/latest`, so they
