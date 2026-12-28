@@ -147,14 +147,38 @@ pub fn emit_overlay(app: &AppHandle, event: OverlayEvent) {
 
 pub fn show_overlay(app: &AppHandle) {
     if let Ok(w) = ensure_overlay(app) {
-        let _ = w.show();
+        set_overlay_visible(&w, true);
     }
 }
 
 pub fn hide_overlay(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(OVERLAY_LABEL) {
-        let _ = w.hide();
+        set_overlay_visible(&w, false);
     }
+}
+
+/// `WebviewWindow::show` activates the window on Windows since tao 0.37.1, even
+/// one built with `focused(false)` (or `focusable(false)`, tauri-apps/tao#1358).
+/// The overlay is shown at the start of every dictation, so that would take
+/// focus from the app the transcript is about to be pasted into. Show it with
+/// `SW_SHOWNOACTIVATE` instead, as tao used to. Hiding has to be native too:
+/// tao never learns the window became visible, so its `hide` would do nothing.
+#[cfg(target_os = "windows")]
+fn set_overlay_visible(window: &WebviewWindow, visible: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_HIDE, SW_SHOWNOACTIVATE};
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let command = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
+    // SAFETY: plain Win32 call on our own window's handle. The Async variant
+    // posts to the owning thread, so it is fine from the coordinator thread.
+    let _ = unsafe { ShowWindowAsync(hwnd, command) };
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_overlay_visible(window: &WebviewWindow, visible: bool) {
+    let _ = if visible { window.show() } else { window.hide() };
 }
 
 #[cfg(test)]
