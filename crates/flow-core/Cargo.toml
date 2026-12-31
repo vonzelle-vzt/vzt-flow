@@ -49,7 +49,7 @@ core-foundation = "0.10"
 core-graphics = "0.25"
 # Meeting mode: system/app audio capture via Apple's ScreenCaptureKit
 # (audio-only SCStream). macOS 13+; safe Rust bindings (v8, current 2026-06).
-screencapturekit = "8"
+screencapturekit = "12"
 
 # Apple Silicon: llama.cpp's Metal backend is what makes cleanup fast
 # (~0.3s warm generation on M-series). It's arm64-oriented (Apple's GPU
